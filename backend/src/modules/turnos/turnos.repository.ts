@@ -17,6 +17,7 @@ export interface ReservedTurn {
   negocio_nombre: string;
   profesional_id: number;
   profesional_nombre: string;
+  token_gestion: string;
 }
 
 export async function reserveTurn(input: {
@@ -26,7 +27,8 @@ export async function reserveTurn(input: {
   /** null: cualquier profesional libre. */
   professionalId: number | null;
   startsAt: string;
-  extra: { telefono?: string; notas?: string };
+  extra: { telefono?: string; notas?: string; whatsapp?: boolean };
+  origin?: string | null;
 }): Promise<ReservedTurn> {
   const client = await pool.connect();
   try {
@@ -48,6 +50,9 @@ export async function reserveTurn(input: {
     if (!reservedTurn) {
       throw new Error('La función reservar_turno no devolvió una reserva');
     }
+    if (input.origin) {
+      await client.query('UPDATE turnos SET origen = $2 WHERE id = $1', [reservedTurn.id, input.origin]);
+    }
 
     const details = await client.query<ReservedTurn>(
       `SELECT turn.id,
@@ -65,7 +70,8 @@ export async function reserveTurn(input: {
               turn.negocio_id,
               negocio.nombre AS negocio_nombre,
               turn.profesional_id,
-              pro.nombre AS profesional_nombre
+              pro.nombre AS profesional_nombre,
+              turn.token_gestion
        FROM turnos AS turn
        JOIN servicios AS service ON service.id = turn.servicio_id
        JOIN usuarios AS customer ON customer.id = turn.usuario_id

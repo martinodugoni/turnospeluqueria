@@ -5,6 +5,11 @@ import { recordApprovedPayment, updateRefundStatus } from '../pagos/pagos.reposi
 import { cancelTurn } from './cancelaciones.repository.js';
 import { markTurnOutcome } from '../admin/admin.repository.js';
 import { reserveTurn } from './turnos.repository.js';
+import { rescheduleTurn } from './reprogramar.service.js';
+import { findOrCreateGuest } from '../auth/auth.repository.js';
+import { enqueueDueReminders } from '../../jobs/recordatorios.js';
+import { notifyWaitlist } from '../../jobs/lista-espera.js';
+import { addToWaitlist } from '../espera/espera.repository.js';
 
 const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 
@@ -382,6 +387,128 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
     );
     await expect(markTurnOutcome(otherNegocioId, turn.id, 'ausente')).rejects.toMatchObject({ statusCode: 409 });
     await expect(markTurnOutcome(negocioId, turn.id, 'ausente')).resolves.toEqual({ id: turn.id, estado: 'ausente' });
+  });
+
+  async function confirm(turn: { id: number; monto_sena: string }, tag: string) {
+    await recordApprovedPayment({
+      paymentId: `test-${tag}-${suffix}`,
+      turnId: turn.id,
+      negocioId,
+      preferenceId: null,
+      amount: Number(turn.monto_sena),
+      currency: 'ARS',
+    });
+  }
+
+  it('crea una sola cuenta de invitado por email y no pisa una cuenta registrada', async () => {
+    const email = `invitado-${suffix}@test.invalid`;
+    const first = await findOrCreateGuest({ nombre: 'Invitada', email, telefono: '3511234567' });
+    const again = await findOrCreateGuest({ nombre: 'Otro nombre', email });
+    expect(first?.id).toBeDefined();
+    expect(again?.id).toBe(first?.id);
+    userIds.push(first!.id);
+    const stored = await pool.query<{ invitado: boolean; password_hash: string | null }>(
+      'SELECT invitado, password_hash FROM usuarios WHERE id = $1',
+      [first!.id],
+    );
+    expect(stored.rows[0]).toEqual({ invitado: true, password_hash: null });
+    const registered = await findOrCreateGuest({ nombre: 'X', email: `reserva-${suffix}@test.invalid` });
+    expect(registered?.id).toBe(userIds[0]);
+  });
+
+  it('el cliente cambia el horario una vez, el local siempre, y nunca sobre un turno ocupado', async () => {
+    await clearTurns();
+    await setCancellationHours(24);
+    const turn = await reserve(userIds[0], service60Id, startsAt);
+    await confirm(turn, 'reprog');
+    const later = new Date(new Date(startsAt).getTime() + 30 * 60 * 1000).toISOString();
+
+    const moved = await rescheduleTurn({
+      turnId: turn.id, newStart: later, professionalId: null, by: { kind: 'cliente', userId: userIds[0] },
+    });
+    expect(new Date(moved.inicio).toISOString()).toBe(later);
+    const notified = await pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM notificaciones
+       WHERE metadata->>'turnId' = $1 AND metadata->>'event' = 'reprogramado' AND tipo = 'email'
+         AND metadata->>'recipientRole' = 'cliente'`,
+      [String(turn.id)],
+    );
+    expect(notified.rows[0].count).toBe('1');
+
+    await expect(rescheduleTurn({
+      turnId: turn.id, newStart: startsAt, professionalId: null, by: { kind: 'cliente', userId: userIds[0] },
+    })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(rescheduleTurn({
+      turnId: turn.id, newStart: startsAt, professionalId: null, by: { kind: 'cliente', userId: userIds[1] },
+    })).rejects.toMatchObject({ statusCode: 404 });
+    await expect(rescheduleTurn({
+      turnId: turn.id, newStart: startsAt, professionalId: null, by: { kind: 'admin', negocioId: otherNegocioId },
+    })).rejects.toMatchObject({ statusCode: 404 });
+
+    await rescheduleTurn({
+      turnId: turn.id, newStart: startsAt, professionalId: professionalId, by: { kind: 'admin', negocioId },
+    });
+    const at2300 = new Date(new Date(startsAt).getTime() + 60 * 60 * 1000).toISOString();
+    await reserve(userIds[1], service30Id, at2300);
+    await expect(rescheduleTurn({
+      turnId: turn.id, newStart: later, professionalId: null, by: { kind: 'admin', negocioId },
+    })).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it('encola un solo recordatorio por horario y vuelve a avisar si el turno se mueve', async () => {
+    await clearTurns();
+    await pool.query(
+      `INSERT INTO config (negocio_id, clave, valor) VALUES ($1, 'horas_recordatorio', '120')
+       ON CONFLICT (negocio_id, clave) DO UPDATE SET valor = EXCLUDED.valor`,
+      [negocioId],
+    );
+    const turn = await reserveTurn({
+      userId: userIds[0], negocioId, serviceId: service60Id, professionalId, startsAt,
+      extra: { telefono: '351 123-4567', whatsapp: true },
+    });
+    await confirm(turn, 'recordatorio');
+    const count = () => pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM notificaciones
+       WHERE metadata->>'turnId' = $1 AND metadata->>'event' = 'recordatorio'`,
+      [String(turn.id)],
+    ).then((result) => result.rows[0].count);
+
+    await enqueueDueReminders(1000);
+    expect(await count()).toBe('1');
+    await enqueueDueReminders(1000);
+    expect(await count()).toBe('1');
+
+    const later = new Date(new Date(startsAt).getTime() + 30 * 60 * 1000).toISOString();
+    await rescheduleTurn({ turnId: turn.id, newStart: later, professionalId: null, by: { kind: 'admin', negocioId } });
+    await enqueueDueReminders(1000);
+    expect(await count()).toBe('2');
+  });
+
+  it('avisa a la lista de espera solo cuando se libera un horario', async () => {
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
+    await confirm(turn, 'espera');
+    await addToWaitlist({
+      negocioId, servicioId: service60Id, profesionalId: null, fecha: date,
+      nombre: 'Esperando', email: `espera-${suffix}@test.invalid`, telefono: null,
+    });
+    const notifiedAt = () => pool.query<{ avisado_en: Date | null }>(
+      'SELECT avisado_en FROM lista_espera WHERE negocio_id = $1',
+      [negocioId],
+    ).then((result) => result.rows[0].avisado_en);
+
+    await notifyWaitlist();
+    expect(await notifiedAt()).toBeNull();
+
+    await cancelTurn({ turnId: turn.id, negocioId, isAdmin: true });
+    await notifyWaitlist();
+    expect(await notifiedAt()).not.toBeNull();
+    const email = await pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM notificaciones
+       WHERE negocio_id = $1 AND metadata->>'template' = 'lista_espera'`,
+      [negocioId],
+    );
+    expect(email.rows[0].count).toBe('1');
   });
 });
 

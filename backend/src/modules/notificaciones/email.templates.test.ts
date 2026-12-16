@@ -9,4 +9,9 @@ describe('plantilla HTML de notificaciones', () => {
     expect(html).not.toContain('<script>');
     expect(html).toContain('Te esperamos.');
   });
+
+  it('convierte en link las direcciones https sin dejar pasar HTML', () => {
+    const html = renderEmailHtml('Turno', 'Gestioná tu turno: https://ejemplo.com/turno/gestionar?token=abc&x=1');
+    expect(html).toContain('<a href="https://ejemplo.com/turno/gestionar?token=abc&amp;x=1"');
+  });
 });

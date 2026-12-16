@@ -2,8 +2,13 @@ import type { PoolClient } from 'pg';
 import { formatInTimeZone } from 'date-fns-tz';
 import { es } from 'date-fns/locale';
 import { pool } from '../../config/db.js';
+import { env } from '../../config/env.js';
+import { isWhatsAppConfigured, normalizeWhatsAppNumber } from './whatsapp.provider.js';
 
-type TurnEvent = 'confirmado' | 'cancelado';
+export type TurnEvent = 'confirmado' | 'cancelado' | 'reprogramado' | 'recordatorio';
+
+/** Canales que procesa el worker (los avisos del panel se guardan ya enviados). */
+const DELIVERY_TYPES = `('email', 'whatsapp')`;
 
 interface TurnNotificationData {
   id: number;
@@ -19,13 +24,17 @@ interface TurnNotificationData {
   negocio_id: number;
   negocio_nombre: string;
   zona_horaria: string;
+  negocio_direccion: string | null;
+  token_gestion: string;
+  datos_extra: { telefono?: string; whatsapp?: boolean } | null;
+  cliente_telefono: string | null;
 }
 
 export async function markExhaustedNotificationsFailed(): Promise<void> {
   await pool.query(
     `UPDATE notificaciones
      SET estado = 'error', procesando_hasta = NULL, updated_at = NOW()
-     WHERE tipo = 'email'
+     WHERE tipo IN ${DELIVERY_TYPES}
        AND estado = 'pendiente'
        AND intentos >= max_intentos
        AND (procesando_hasta IS NULL OR procesando_hasta <= NOW())`,
@@ -40,6 +49,7 @@ interface AdminRecipient {
 
 export interface ClaimedNotification {
   id: number;
+  tipo: 'email' | 'whatsapp';
   destino: string;
   asunto: string;
   cuerpo: string;
@@ -57,7 +67,9 @@ export async function enqueueTurnEvent(
     `SELECT t.id, u.id AS cliente_id, u.nombre AS cliente_nombre, u.email AS cliente_email,
             s.nombre AS servicio, t.inicio, t.precio_total, t.monto_sena, t.saldo_local,
             (SELECT valor FROM config c WHERE c.negocio_id = t.negocio_id AND c.clave = 'horas_cancelacion') AS horas_cancelacion,
-            n.id AS negocio_id, n.nombre AS negocio_nombre, n.zona_horaria
+            n.id AS negocio_id, n.nombre AS negocio_nombre, n.zona_horaria,
+            n.direccion AS negocio_direccion, t.token_gestion, t.datos_extra,
+            u.telefono AS cliente_telefono
      FROM turnos t
      JOIN usuarios u ON u.id = t.usuario_id
      JOIN servicios s ON s.id = t.servicio_id
@@ -85,22 +97,56 @@ export async function enqueueTurnEvent(
   const montoTotal = formatCurrency(turn.precio_total);
   const montoSena = formatCurrency(turn.monto_sena);
   const saldo = formatCurrency(turn.saldo_local);
-  const action = event === 'confirmado' ? 'confirmó' : 'canceló';
-  const subject = event === 'confirmado'
-    ? `Turno confirmado - ${turn.negocio_nombre}`
-    : `Turno cancelado - ${turn.negocio_nombre}`;
-  const clientBody = event === 'confirmado'
-    ? [
-      `Hola ${turn.cliente_nombre},`,
-      `Tu turno para ${turn.servicio} quedó confirmado para el ${fecha}.`,
-      `Precio total: ${montoTotal}. Seña abonada: ${montoSena}. Saldo a pagar en el local: ${saldo}.`,
-      `Podés cancelar el turno hasta ${turn.horas_cancelacion ?? '24'} horas antes.`,
-    ].join('\n\n')
-    : [
-      `Hola ${turn.cliente_nombre},`,
-      `Tu turno para ${turn.servicio}, previsto para el ${fecha}, fue cancelado.`,
-      'Si necesitás otro horario, podés reservarlo desde nuestra página.',
-    ].join('\n\n');
+  const manageLink = `${env.FRONTEND_URL.replace(/\/$/, '')}/turno/gestionar?token=${turn.token_gestion}`;
+  const startKey = turn.inicio.toISOString();
+  // Un turno movido puede volver a avisarse: la clave incluye el horario.
+  const eventKey = event === 'reprogramado' || event === 'recordatorio' ? `${event}:${startKey}` : event;
+  const copy = {
+    confirmado: {
+      subject: `Turno confirmado - ${turn.negocio_nombre}`,
+      body: [
+        `Hola ${turn.cliente_nombre},`,
+        `Tu turno para ${turn.servicio} quedó confirmado para el ${fecha}.`,
+        `Precio total: ${montoTotal}. Seña abonada: ${montoSena}. Saldo a pagar en el local: ${saldo}.`,
+        `Podés cancelar o cambiar el horario hasta ${turn.horas_cancelacion ?? '24'} horas antes desde este link: ${manageLink}`,
+      ],
+      action: 'confirmó',
+      panel: 'Nuevo turno confirmado',
+    },
+    cancelado: {
+      subject: `Turno cancelado - ${turn.negocio_nombre}`,
+      body: [
+        `Hola ${turn.cliente_nombre},`,
+        `Tu turno para ${turn.servicio}, previsto para el ${fecha}, fue cancelado.`,
+        'Si necesitás otro horario, podés reservarlo desde nuestra página.',
+      ],
+      action: 'canceló',
+      panel: 'Turno cancelado',
+    },
+    reprogramado: {
+      subject: `Cambio de horario - ${turn.negocio_nombre}`,
+      body: [
+        `Hola ${turn.cliente_nombre},`,
+        `Tu turno para ${turn.servicio} ahora es el ${fecha}. La seña que pagaste sigue valiendo.`,
+        `Si necesitás algo más, usá este link: ${manageLink}`,
+      ],
+      action: 'cambió el horario del',
+      panel: 'Turno con nuevo horario',
+    },
+    recordatorio: {
+      subject: `Te esperamos - ${turn.negocio_nombre}`,
+      body: [
+        `Hola ${turn.cliente_nombre},`,
+        `Te recordamos tu turno para ${turn.servicio} el ${fecha}${turn.negocio_direccion ? ` en ${turn.negocio_direccion}` : ''}.`,
+        `Saldo a pagar en el local: ${saldo}.`,
+        `Si no podés venir, avisanos desde este link: ${manageLink}`,
+      ],
+      action: '',
+      panel: '',
+    },
+  }[event];
+  const subject = copy.subject;
+  const clientBody = copy.body.join('\n\n');
   const clientMetadata = {
     template: 'turno',
     event,
@@ -108,17 +154,18 @@ export async function enqueueTurnEvent(
     turnId: turn.id,
     clientName: turn.cliente_nombre,
     serviceName: turn.servicio,
-    startsAt: turn.inicio.toISOString(),
+    startsAt: startKey,
     total: turn.precio_total,
     deposit: turn.monto_sena,
     balance: turn.saldo_local,
     cancellationHours: turn.horas_cancelacion ?? '24',
+    manageLink,
   };
 
   await enqueue(
     client,
     turn.negocio_id,
-    `turno:${turn.id}:${event}:cliente:${turn.cliente_id}:email`,
+    `turno:${turn.id}:${eventKey}:cliente:${turn.cliente_id}:email`,
     'email',
     turn.cliente_email,
     subject,
@@ -126,12 +173,36 @@ export async function enqueueTurnEvent(
     clientMetadata,
   );
 
+  // WhatsApp: solo el recordatorio, solo si el cliente lo aceptó al reservar.
+  const phone = normalizeWhatsAppNumber(turn.datos_extra?.telefono ?? turn.cliente_telefono ?? '');
+  if (event === 'recordatorio' && turn.datos_extra?.whatsapp === true && phone && isWhatsAppConfigured()) {
+    await enqueue(
+      client,
+      turn.negocio_id,
+      `turno:${turn.id}:${eventKey}:cliente:${turn.cliente_id}:whatsapp`,
+      'whatsapp',
+      phone,
+      subject,
+      clientBody,
+      {
+        template: 'recordatorio',
+        turnId: turn.id,
+        // Parámetros de la plantilla aprobada en WhatsApp, en orden.
+        params: [turn.cliente_nombre, turn.negocio_nombre, turn.servicio, `${dia} ${hora}`, manageLink],
+      },
+    );
+  }
+
+  // El recordatorio es solo para el cliente.
+  if (event === 'recordatorio') return;
+  const action = copy.action;
+
   const adminSummary = `${turn.cliente_nombre} ${action} turno para ${dia} y ${hora}.`;
   for (const admin of adminsResult.rows) {
     await enqueue(
       client,
       turn.negocio_id,
-      `turno:${turn.id}:${event}:admin:${admin.id}:email`,
+      `turno:${turn.id}:${eventKey}:admin:${admin.id}:email`,
       'email',
       admin.email,
       subject,
@@ -150,10 +221,10 @@ export async function enqueueTurnEvent(
     await enqueue(
       client,
       turn.negocio_id,
-      `turno:${turn.id}:${event}:admin:${admin.id}:panel`,
+      `turno:${turn.id}:${eventKey}:admin:${admin.id}:panel`,
       'admin_panel',
       admin.email,
-      event === 'confirmado' ? 'Nuevo turno confirmado' : 'Turno cancelado',
+      copy.panel,
       adminSummary,
       { turnId: turn.id, adminId: admin.id, event },
       'enviado',
@@ -166,7 +237,7 @@ export async function claimPendingNotifications(limit = 20): Promise<ClaimedNoti
     `WITH candidates AS (
        SELECT id
        FROM notificaciones
-       WHERE tipo = 'email'
+       WHERE tipo IN ${DELIVERY_TYPES}
          AND estado IN ('pendiente', 'error')
          AND intentos < max_intentos
          AND proximo_intento_en <= NOW()
@@ -182,7 +253,7 @@ export async function claimPendingNotifications(limit = 20): Promise<ClaimedNoti
          updated_at = NOW()
      FROM candidates
      WHERE n.id = candidates.id
-     RETURNING n.id, n.destino, n.asunto, n.cuerpo, n.intentos, n.max_intentos, n.metadata`,
+     RETURNING n.id, n.tipo, n.destino, n.asunto, n.cuerpo, n.intentos, n.max_intentos, n.metadata`,
     [limit],
   );
   return result.rows;
@@ -192,10 +263,10 @@ export async function markNotificationSent(id: number, attempts: number): Promis
   const result = await pool.query(
     `UPDATE notificaciones
      SET estado = 'enviado', procesando_hasta = NULL, updated_at = NOW()
-     WHERE id = $1 AND tipo = 'email' AND intentos = $2 AND procesando_hasta IS NOT NULL`,
+     WHERE id = $1 AND tipo IN ${DELIVERY_TYPES} AND intentos = $2 AND procesando_hasta IS NOT NULL`,
     [id, attempts],
   );
-  if (result.rowCount !== 1) throw new Error(`No se pudo marcar como enviado el email ${id}`);
+  if (result.rowCount !== 1) throw new Error(`No se pudo marcar como enviada la notificación ${id}`);
 }
 
 export async function markNotificationFailed(
@@ -213,11 +284,11 @@ export async function markNotificationFailed(
            ELSE NOW()
          END,
          updated_at = NOW()
-     WHERE id = $1 AND tipo = 'email' AND intentos = $3`,
+     WHERE id = $1 AND tipo IN ${DELIVERY_TYPES} AND intentos = $3`,
     [id, retryDelayMinutes, attempts],
   );
   if (result.rowCount !== 1) {
-    throw new Error(`No se pudo registrar el error del email ${id} (máximo ${maxAttempts})`);
+    throw new Error(`No se pudo registrar el error de la notificación ${id} (máximo ${maxAttempts})`);
   }
 }
 
@@ -297,7 +368,7 @@ async function enqueue(
   client: PoolClient,
   negocioId: number | null,
   dedupeKey: string,
-  type: 'email' | 'admin_panel',
+  type: 'email' | 'whatsapp' | 'admin_panel',
   destination: string,
   subject: string,
   body: string,

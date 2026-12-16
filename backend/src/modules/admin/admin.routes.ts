@@ -11,6 +11,9 @@ import {
   getMercadoPagoStatus,
 } from '../pagos/mercadopago.oauth.js';
 import { cancelAdminTurn } from '../turnos/cancelaciones.service.js';
+import { deleteWaitlistEntry, listWaitlist } from '../espera/espera.repository.js';
+import { rescheduleTurn } from '../turnos/reprogramar.service.js';
+import { rescheduleSchema } from '../turnos/turnos.schemas.js';
 import {
   createAdminBlock,
   createAdminProfessional,
@@ -118,6 +121,8 @@ const configBodySchema = z.object({
   horas_cancelacion: z.number().int().min(0).max(720).optional(),
   intervalo_grilla: z.number().int().min(5).max(240).optional(),
   dias_max_anticipacion: z.number().int().min(1).max(365).optional(),
+  horas_recordatorio: z.number().int().min(0).max(168).optional(),
+  max_reprogramaciones: z.number().int().min(0).max(10).optional(),
 }).strict().refine((values) => Object.keys(values).length > 0, {
   message: 'Mandá al menos un valor para actualizar',
 });
@@ -276,6 +281,28 @@ adminRouter.get('/turnos', asyncHandler(async (req, res) => {
 adminRouter.post('/turnos/:id/cancelar', asyncHandler(async (req, res) => {
   const result = await cancelAdminTurn(idSchema.parse(req.params.id), adminNegocioId(req));
   res.json({ success: true, data: result });
+}));
+
+adminRouter.post('/turnos/:id/reprogramar', asyncHandler(async (req, res) => {
+  const input = rescheduleSchema.parse(req.body);
+  const turno = await rescheduleTurn({
+    turnId: idSchema.parse(req.params.id),
+    newStart: input.inicio,
+    professionalId: input.profesionalId ?? null,
+    by: { kind: 'admin', negocioId: adminNegocioId(req) },
+  });
+  res.json({ success: true, data: { turno } });
+}));
+
+adminRouter.get('/lista-espera', asyncHandler(async (req, res) => {
+  const espera = await listWaitlist(adminNegocioId(req));
+  res.json({ success: true, data: { espera } });
+}));
+
+adminRouter.delete('/lista-espera/:id', asyncHandler(async (req, res) => {
+  const deleted = await deleteWaitlistEntry(adminNegocioId(req), idSchema.parse(req.params.id));
+  if (!deleted) throw new HttpError(404, 'No encontramos ese pedido');
+  res.json({ success: true, data: { deleted: true } });
 }));
 
 adminRouter.patch('/turnos/:id/estado', asyncHandler(async (req, res) => {

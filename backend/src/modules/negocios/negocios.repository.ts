@@ -145,6 +145,8 @@ export const DEFAULT_CONFIG: Record<string, string> = {
   horas_cancelacion: '24',
   intervalo_grilla: '30',
   dias_max_anticipacion: '30',
+  horas_recordatorio: '24',
+  max_reprogramaciones: '1',
 };
 
 /** Crea un local con su configuración inicial y su primer profesional. */

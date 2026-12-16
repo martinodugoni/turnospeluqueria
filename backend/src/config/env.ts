@@ -34,6 +34,13 @@ const envSchema = z.object({
   MP_PENDING_URL: z.string().default('http://localhost:5173/turno/pendiente'),
   RESEND_API_KEY: z.string().default(''),
   EMAIL_FROM: z.string().default('no-reply@ejemplo.com'),
+  // WhatsApp Cloud API (Meta) para los recordatorios. Sin estas variables
+  // los recordatorios salen solo por email.
+  WHATSAPP_TOKEN: z.string().default(''),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().default(''),
+  WHATSAPP_TEMPLATE_RECORDATORIO: z.string().default(''),
+  WHATSAPP_TEMPLATE_LANG: z.string().default('es_AR'),
+  WHATSAPP_API_VERSION: z.string().default('v21.0'),
   TZ: z.string().default('America/Argentina/Cordoba'),
   // Cantidad de proxies delante del backend (por ejemplo 1 detrás de un balanceador).
   TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),

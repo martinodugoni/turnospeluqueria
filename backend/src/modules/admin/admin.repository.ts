@@ -7,6 +7,8 @@ export const editableConfigKeys = [
   'horas_cancelacion',
   'intervalo_grilla',
   'dias_max_anticipacion',
+  'horas_recordatorio',
+  'max_reprogramaciones',
 ] as const;
 
 export type EditableConfigKey = (typeof editableConfigKeys)[number];
@@ -85,6 +87,9 @@ export interface AdminTurn {
   profesional_id: number;
   profesional: string;
   pago_estado: string | null;
+  servicio_id: number;
+  origen: string | null;
+  reprogramaciones: number;
 }
 
 export interface AdminNegocio {
@@ -469,7 +474,7 @@ export async function listAdminTurns(negocioId: number, filters: {
     `SELECT t.id, t.inicio, t.fin, t.estado, t.precio_total, t.monto_sena, t.saldo_local, t.datos_extra,
             u.nombre AS cliente_nombre, u.email AS cliente_email, u.telefono AS cliente_telefono,
             s.nombre AS servicio, t.profesional_id, p.nombre AS profesional,
-            payment.estado AS pago_estado
+            payment.estado AS pago_estado, t.servicio_id, t.origen, t.reprogramaciones
      FROM turnos t
      JOIN negocios n ON n.id = t.negocio_id
      JOIN usuarios u ON u.id = t.usuario_id

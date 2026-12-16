@@ -19,7 +19,9 @@ BEGIN
     (v_negocio, 'tiempo_espera_retencion', '7'),
     (v_negocio, 'horas_cancelacion', '24'),
     (v_negocio, 'intervalo_grilla', '30'),
-    (v_negocio, 'dias_max_anticipacion', '30')
+    (v_negocio, 'dias_max_anticipacion', '30'),
+    (v_negocio, 'horas_recordatorio', '24'),
+    (v_negocio, 'max_reprogramaciones', '1')
   ON CONFLICT (negocio_id, clave) DO NOTHING;
 
   INSERT INTO usuarios (nombre, email, password_hash, rol, activo, negocio_id) VALUES

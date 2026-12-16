@@ -5,14 +5,15 @@ export interface UserRecord {
   id: number;
   nombre: string;
   email: string;
-  password_hash: string;
+  password_hash: string | null;
+  invitado: boolean;
   telefono: string | null;
   rol: 'cliente' | 'admin';
   activo: boolean;
   negocio_id: number | null;
 }
 
-const userColumns = 'id, nombre, email, password_hash, telefono, rol, activo, negocio_id';
+const userColumns = 'id, nombre, email, password_hash, invitado, telefono, rol, activo, negocio_id';
 
 export async function findUserByEmail(email: string): Promise<UserRecord | undefined> {
   const result = await query<UserRecord>(`SELECT ${userColumns} FROM usuarios WHERE email = $1`, [email]);
@@ -82,10 +83,35 @@ export async function consumePasswordReset(tokenHash: string, passwordHash: stri
        RETURNING usuario_id
      )
      UPDATE usuarios u
-     SET password_hash = $2, actualizado_en = NOW()
+     SET password_hash = $2, invitado = FALSE, actualizado_en = NOW()
      FROM reset
      WHERE u.id = reset.usuario_id AND u.activo = TRUE`,
     [tokenHash, passwordHash],
   );
   return result.rowCount === 1;
+}
+
+/**
+ * Devuelve el cliente con ese correo o crea uno "invitado" (sin contraseña)
+ * para quien reserva sin cuenta. Nunca devuelve un administrador.
+ */
+export async function findOrCreateGuest(input: {
+  nombre: string;
+  email: string;
+  telefono?: string;
+}): Promise<{ id: number; rol: 'cliente' | 'admin'; activo: boolean }> {
+  const result = await query<{ id: number; rol: 'cliente' | 'admin'; activo: boolean }>(
+    `WITH nuevo AS (
+       INSERT INTO usuarios (nombre, email, password_hash, telefono, rol, invitado)
+       VALUES ($1, $2, NULL, $3, 'cliente', TRUE)
+       ON CONFLICT (email) DO NOTHING
+       RETURNING id, rol, activo
+     )
+     SELECT id, rol, activo FROM nuevo
+     UNION ALL
+     SELECT id, rol, activo FROM usuarios WHERE email = $2
+     LIMIT 1`,
+    [input.nombre, input.email, input.telefono ?? null],
+  );
+  return result.rows[0];
 }

@@ -52,6 +52,11 @@ export async function register(input: {
   telefono?: string;
 }): Promise<{ user: PublicUser; token: string }> {
   const existingUser = await findUserByEmail(input.email);
+  if (existingUser?.invitado) {
+    // Ya reservó sin cuenta con este correo. Para no dejar que otra persona
+    // se quede con sus turnos, la contraseña se crea con el link por email.
+    throw new HttpError(409, 'Ya reservaste con este correo. Para crear tu contraseña usá "¿Olvidaste tu contraseña?" y te mandamos un link.');
+  }
   if (existingUser) {
     throw new HttpError(409, 'Ya existe una cuenta con ese correo');
   }
@@ -74,7 +79,7 @@ export async function register(input: {
 
 export async function login(email: string, password: string): Promise<{ user: PublicUser; token: string }> {
   const user = await findUserByEmail(email);
-  if (!user || !user.activo || !(await bcrypt.compare(password, user.password_hash))) {
+  if (!user || !user.activo || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) {
     throw new HttpError(401, 'Correo o contraseña incorrectos');
   }
 
@@ -109,7 +114,9 @@ export async function requestPasswordReset(email: string): Promise<void> {
     subject: 'Cambiá tu contraseña',
     body: [
       `Hola ${user.nombre},`,
-      'Recibimos un pedido para cambiar la contraseña de tu cuenta de turnos.',
+      user.invitado
+        ? 'Recibimos un pedido para crear la contraseña de tu cuenta de turnos. Así vas a ver todas tus reservas en un solo lugar.'
+        : 'Recibimos un pedido para cambiar la contraseña de tu cuenta de turnos.',
       `Para elegir una nueva, entrá a este enlace (vale por ${RESET_MINUTES} minutos):\n${link.toString()}`,
       'Si no lo pediste vos, ignorá este correo y tu contraseña sigue igual.',
     ].join('\n\n'),

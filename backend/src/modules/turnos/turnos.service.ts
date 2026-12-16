@@ -14,6 +14,7 @@ export async function reserveTurn(userId: number, negocioId: number, input: Rese
       professionalId: input.profesionalId ?? null,
       startsAt: input.inicio,
       extra: input.datosExtra,
+      origin: input.origen ?? null,
     });
   } catch (error) {
     if (hasDatabaseCode(error, '23P01')) {

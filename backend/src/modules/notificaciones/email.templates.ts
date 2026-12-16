@@ -1,7 +1,7 @@
 export function renderEmailHtml(subject: string, body: string): string {
   const paragraphs = body
     .split(/\n{2,}/)
-    .map((paragraph) => `<p style="margin:0 0 16px;line-height:1.6">${escapeHtml(paragraph).replace(/\n/g, '<br>')}</p>`)
+    .map((paragraph) => `<p style="margin:0 0 16px;line-height:1.6">${linkify(escapeHtml(paragraph)).replace(/\n/g, '<br>')}</p>`)
     .join('');
 
   return `<!doctype html>
@@ -29,4 +29,9 @@ function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/** Convierte en link las direcciones https que ya pasaron por escapeHtml. */
+function linkify(escaped: string): string {
+  return escaped.replace(/https?:\/\/[^\s<]+/g, (url) => `<a href="${url}" style="color:#7c3aed">${url}</a>`);
 }

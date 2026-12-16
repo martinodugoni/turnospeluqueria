@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { asyncHandler } from '../../middlewares/async-handler.js';
-import { requireAuth } from '../../middlewares/auth.js';
+import { optionalAuth } from '../../middlewares/auth.js';
 import { HttpError } from '../../middlewares/http-error.js';
 import { setSessionCookie } from '../auth/auth.controller.js';
-import { createUser, findUserByEmail, findUserById } from '../auth/auth.repository.js';
+import { createUser, findOrCreateGuest, findUserByEmail, findUserById } from '../auth/auth.repository.js';
 import { createToken, hashPassword, isUniqueViolation, toPublicUser } from '../auth/auth.service.js';
 import { assertCheckoutConfiguration, createTurnPreference } from '../pagos/preferencias.service.js';
+import { addToWaitlist } from '../espera/espera.repository.js';
 import { reserveTurnSchema } from '../turnos/turnos.schemas.js';
 import { reserveTurn } from '../turnos/turnos.service.js';
 import {
@@ -18,7 +19,7 @@ import {
   listPublicProfessionals,
   listPublicServices,
 } from './negocios.repository.js';
-import { createNegocioSchema, daysQuerySchema, slotsQuerySchema, slugSchema } from './negocios.schemas.js';
+import { createNegocioSchema, waitlistSchema, daysQuerySchema, slotsQuerySchema, slugSchema } from './negocios.schemas.js';
 
 export const negociosRouter = Router();
 
@@ -33,6 +34,7 @@ function limiter(limit: number, message: string) {
 }
 
 const reservationLimiter = limiter(10, 'Demasiadas solicitudes de reserva. Probá de nuevo en unos minutos.');
+const waitlistLimiter = limiter(10, 'Demasiadas solicitudes. Probá de nuevo en unos minutos.');
 const signupLimiter = limiter(5, 'Demasiados intentos. Probá de nuevo en unos minutos.');
 
 async function negocioFromParam(rawSlug: unknown) {
@@ -106,12 +108,31 @@ negociosRouter.get('/:slug/agenda/horarios', asyncHandler(async (req, res) => {
   res.json({ success: true, data: { horarios } });
 }));
 
-negociosRouter.post('/:slug/turnos', requireAuth, reservationLimiter, asyncHandler(async (req, res) => {
-  if (!req.user) throw new HttpError(401, 'Tenés que iniciar sesión');
+negociosRouter.post('/:slug/turnos', reservationLimiter, optionalAuth, asyncHandler(async (req, res) => {
   const negocio = await negocioFromParam(req.params.slug);
   assertCheckoutConfiguration();
   const input = reserveTurnSchema.parse(req.body);
-  const turno = await reserveTurn(req.user.id, negocio.id, input);
+
+  let userId: number;
+  if (req.user) {
+    if (req.user.rol !== 'cliente') {
+      throw new HttpError(403, 'Estás con una cuenta de administración. Para reservar, salí o usá una cuenta de cliente.');
+    }
+    userId = req.user.id;
+  } else {
+    if (!input.cliente) throw new HttpError(400, 'Completá tu nombre y tu correo para reservar');
+    const telefono = input.cliente.telefono || input.datosExtra.telefono || undefined;
+    let guest = await findOrCreateGuest({ ...input.cliente, telefono });
+    // Si otra reserva creó la cuenta al mismo tiempo, la buscamos de nuevo.
+    guest ??= await findOrCreateGuest({ ...input.cliente, telefono });
+    if (!guest || guest.rol !== 'cliente' || !guest.activo) {
+      throw new HttpError(409, 'Con ese correo no se puede reservar sin iniciar sesión. Ingresá a tu cuenta o usá otro correo.');
+    }
+    userId = guest.id;
+    if (telefono && !input.datosExtra.telefono) input.datosExtra.telefono = telefono;
+  }
+
+  const turno = await reserveTurn(userId, negocio.id, input);
   const initPoint = await createTurnPreference(turno);
   res.status(201).json({
     success: true,
@@ -129,8 +150,25 @@ negociosRouter.post('/:slug/turnos', requireAuth, reservationLimiter, asyncHandl
         montoSena: turno.monto_sena,
         saldoLocal: turno.saldo_local,
         servicio: turno.servicio_nombre,
+        tokenGestion: turno.token_gestion,
       },
       initPoint,
     },
   });
+}));
+
+// Anotarse para que avisemos por email si se libera un horario ese día.
+negociosRouter.post('/:slug/lista-espera', waitlistLimiter, asyncHandler(async (req, res) => {
+  const negocio = await negocioFromParam(req.params.slug);
+  const input = waitlistSchema.parse(req.body);
+  const result = await addToWaitlist({
+    negocioId: negocio.id,
+    servicioId: input.servicioId,
+    profesionalId: input.profesionalId ?? null,
+    fecha: input.fecha,
+    nombre: input.nombre,
+    email: input.email,
+    telefono: input.telefono || null,
+  });
+  res.status(result === 'creado' ? 201 : 200).json({ success: true, data: { estado: result } });
 }));

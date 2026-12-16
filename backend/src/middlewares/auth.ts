@@ -79,3 +79,18 @@ export function adminNegocioId(req: Express.Request): number {
   if (!negocioId) throw new HttpError(403, 'No tenés permisos para realizar esta acción');
   return negocioId;
 }
+
+/**
+ * Como requireAuth, pero deja pasar sin sesión. Si hay una cookie
+ * inválida o de una cuenta no disponible, sigue como invitado.
+ */
+export const optionalAuth: RequestHandler = (req, res, next) => {
+  if (typeof req.cookies?.turnos_token !== 'string') {
+    next();
+    return;
+  }
+  requireAuth(req, res, (error?: unknown) => {
+    if (error) req.user = undefined;
+    next();
+  });
+};

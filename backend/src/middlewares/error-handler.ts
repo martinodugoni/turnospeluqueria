@@ -22,6 +22,16 @@ export const errorHandler: ErrorRequestHandler = (error: unknown, _req, res, _ne
     return;
   }
 
+  // JSON mal formado o cuerpo demasiado grande (errores de express.json).
+  const bodyError = error as { type?: string; status?: number };
+  if (typeof bodyError?.type === 'string' && bodyError.type.startsWith('entity.') && bodyError.status && bodyError.status < 500) {
+    res.status(bodyError.status).json({
+      success: false,
+      error: { message: 'Los datos enviados no son válidos' },
+    });
+    return;
+  }
+
   console.error('Error no controlado en la API:', error);
   res.status(500).json({
     success: false,

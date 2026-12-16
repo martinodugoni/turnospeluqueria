@@ -48,3 +48,12 @@ export const createNegocioSchema = z.object({
     telefono: z.string().trim().max(40).optional(),
   }).strict(),
 }).strict();
+
+export const waitlistSchema = z.object({
+  servicioId: idSchema,
+  profesionalId: idSchema.nullable().optional(),
+  fecha: dateSchema,
+  nombre: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(160).transform((value) => value.toLowerCase()),
+  telefono: z.string().trim().max(40).optional(),
+}).strict();
