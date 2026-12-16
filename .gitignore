@@ -1,0 +1,14 @@
+node_modules
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env
+dist
+coverage
+*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
+.DS_Store
+npm-debug.log*
+postgres-data
