@@ -9,6 +9,7 @@ coverage
 *.tsbuildinfo
 frontend/vite.config.js
 frontend/vite.config.d.ts
+receipt.pdf
 .DS_Store
 npm-debug.log*
 postgres-data
