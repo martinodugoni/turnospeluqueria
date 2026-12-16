@@ -4,6 +4,36 @@ export interface ApiUser {
   email: string;
   telefono: string | null;
   rol: 'cliente' | 'admin';
+  negocio: { id: number; slug: string; nombre: string } | null;
+}
+
+export const DEFAULT_TIME_ZONE = 'America/Argentina/Cordoba';
+
+export interface NegocioInfo {
+  slug: string;
+  nombre: string;
+  direccion: string | null;
+  telefono: string | null;
+  zona_horaria: string;
+  horas_cancelacion: number;
+  acepta_pagos: boolean;
+}
+
+export interface PublicService extends Service {
+  profesionales: number[];
+}
+
+export interface PublicProfessional {
+  id: number;
+  nombre: string;
+  descripcion: string | null;
+  servicios: number[];
+}
+
+export interface NegocioPublic {
+  negocio: NegocioInfo;
+  servicios: PublicService[];
+  profesionales: PublicProfessional[];
 }
 
 export interface Service {
@@ -18,13 +48,19 @@ export interface Service {
 export interface AvailableSlot {
   inicio: string;
   fin: string;
+  profesionales: number[];
 }
 
 export interface CustomerTurn {
   id: number;
   inicio: string;
   fin: string;
-  estado: 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado';
+  estado: 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado' | 'ausente';
+  profesional: string | null;
+  negocio: string;
+  negocio_slug: string;
+  negocio_direccion: string | null;
+  zona_horaria: string;
   precio_total: string;
   monto_sena: string;
   saldo_local: string;
@@ -75,9 +111,9 @@ export function formatARS(value: string | number): string {
   return new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(Number(value));
 }
 
-export function formatDateTime(value: string): string {
+export function formatDateTime(value: string, timeZone: string = DEFAULT_TIME_ZONE): string {
   return new Intl.DateTimeFormat('es-AR', {
-    timeZone: 'America/Argentina/Cordoba',
+    timeZone,
     weekday: 'long',
     day: 'numeric',
     month: 'long',
@@ -91,4 +127,8 @@ export function dateInputValue(date: Date): string {
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+export function formatClock(value: string, timeZone: string = DEFAULT_TIME_ZONE): string {
+  return new Intl.DateTimeFormat('es-AR', { timeZone, hour: '2-digit', minute: '2-digit' }).format(new Date(value));
 }

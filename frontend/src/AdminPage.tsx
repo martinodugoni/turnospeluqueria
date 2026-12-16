@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { InputHTMLAttributes } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import { ApiError, apiRequest, dateInputValue, formatARS, formatDateTime } from './api.js';
 
-type AdminTab = 'agenda' | 'servicios' | 'horarios' | 'bloqueos' | 'config' | 'notificaciones';
-type TurnState = 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado';
+type AdminTab = 'agenda' | 'profesionales' | 'servicios' | 'horarios' | 'bloqueos' | 'local' | 'config' | 'notificaciones';
+type TurnState = 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado' | 'ausente';
 type ServiceDraft = {
   nombre: string;
   descripcion: string;
@@ -15,8 +16,20 @@ type ServiceDraft = {
   activo: boolean;
 };
 type Service = ServiceDraft & { id: number; monto_sena: string };
-type Schedule = { id: number; dia_semana: number; inicio: string; fin: string; activo: boolean };
-type Block = { id: number; tipo: 'feriado' | 'vacaciones' | 'descanso'; fecha: string; descripcion: string | null; activo: boolean };
+type Professional = { id: number; nombre: string; descripcion: string | null; orden: number; activo: boolean; servicios: number[] };
+type Schedule = { id: number; profesional_id: number; dia_semana: number; inicio: string; fin: string; activo: boolean };
+type Block = {
+  id: number;
+  tipo: 'feriado' | 'vacaciones' | 'descanso';
+  profesional_id: number | null;
+  profesional: string | null;
+  desde: string;
+  hasta: string;
+  descripcion: string | null;
+  activo: boolean;
+};
+type Negocio = { id: number; slug: string; nombre: string; direccion: string | null; telefono: string | null; zona_horaria: string };
+type MercadoPagoStatus = { conectado: boolean; conectadoEn: string | null; cuenta: string | null; disponible: boolean; modoPrueba: boolean };
 type AdminTurn = {
   id: number;
   inicio: string;
@@ -30,6 +43,8 @@ type AdminTurn = {
   cliente_email: string;
   cliente_telefono: string | null;
   servicio: string;
+  profesional_id: number;
+  profesional: string;
   pago_estado: string | null;
 };
 type Notification = { id: number; asunto: string; cuerpo: string; created_at: string; leida_en: string | null };
@@ -37,10 +52,12 @@ type Config = Record<'tiempo_espera_retencion' | 'horas_cancelacion' | 'interval
 
 const tabs: Array<{ id: AdminTab; label: string }> = [
   { id: 'agenda', label: 'Agenda' },
+  { id: 'profesionales', label: 'Profesionales' },
   { id: 'servicios', label: 'Servicios' },
   { id: 'horarios', label: 'Horarios' },
   { id: 'bloqueos', label: 'Bloqueos' },
-  { id: 'config', label: 'Configuración' },
+  { id: 'local', label: 'Mi local' },
+  { id: 'config', label: 'Reglas' },
   { id: 'notificaciones', label: 'Avisos' },
 ];
 const weekdays = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
@@ -56,9 +73,28 @@ const blankService: ServiceDraft = {
 };
 
 export function AdminPage() {
-  const [tab, setTab] = useState<AdminTab>('agenda');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = tabs.some((item) => item.id === searchParams.get('tab')) ? searchParams.get('tab') as AdminTab : 'agenda';
+  const [tab, setTab] = useState<AdminTab>(initialTab);
   const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const queryClient = useQueryClient();
+  const negocioQuery = useQuery({
+    queryKey: ['admin-negocio'],
+    queryFn: () => apiRequest<{ negocio: Negocio; mercadoPago: MercadoPagoStatus }>('/admin/negocio'),
+  });
+  const negocio = negocioQuery.data?.negocio;
+
+  useEffect(() => {
+    const mp = searchParams.get('mp');
+    const welcome = searchParams.get('bienvenida');
+    if (!mp && !welcome && !searchParams.get('tab')) return;
+    if (mp === 'conectado') setFeedback({ message: 'Listo, tu cuenta de Mercado Pago quedó conectada. Las señas van a ir directo ahí.', error: false });
+    else if (mp === 'error') setFeedback({ message: 'No se pudo conectar Mercado Pago. Probá de nuevo.', error: true });
+    else if (welcome) setFeedback({ message: '¡Tu local está creado! Cargá servicios y horarios, y conectá Mercado Pago para empezar a recibir reservas.', error: false });
+    setSearchParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const notificationsQuery = useQuery({
     queryKey: ['admin-notifications'],
     queryFn: () => apiRequest<{ notifications: Notification[]; unreadCount: number }>('/admin/notificaciones'),
@@ -66,9 +102,11 @@ export function AdminPage() {
   const unreadCount = notificationsQuery.data?.unreadCount ?? 0;
   const content = {
     agenda: <AgendaPanel onFeedback={setFeedback} />,
+    profesionales: <ProfessionalsPanel onFeedback={setFeedback} />,
     servicios: <ServicesPanel onFeedback={setFeedback} />,
     horarios: <SchedulesPanel onFeedback={setFeedback} />,
     bloqueos: <BlocksPanel onFeedback={setFeedback} />,
+    local: <LocalPanel onFeedback={setFeedback} />,
     config: <ConfigPanel onFeedback={setFeedback} />,
     notificaciones: <NotificationsPanel onFeedback={setFeedback} />,
   }[tab];
@@ -76,7 +114,13 @@ export function AdminPage() {
   return (
     <section className="admin-page">
       <div className="admin-welcome">
-        <div><span className="eyebrow">PANEL DE GESTIÓN</span><h1>Administración</h1><p>Controlá la agenda y la operación de la barbería.</p></div>
+        <div>
+          <span className="eyebrow">PANEL DE GESTIÓN</span>
+          <h1>{negocio?.nombre ?? 'Administración'}</h1>
+          {negocio
+            ? <p>Link de reservas: <a href={`/${negocio.slug}`} target="_blank" rel="noreferrer">{publicLink(negocio.slug)}</a></p>
+            : <p>Controlá la agenda y la operación del local.</p>}
+        </div>
         <button className="button button-secondary" type="button" onClick={() => {
           void queryClient.invalidateQueries();
           setFeedback({ message: 'Datos actualizados.', error: false });
@@ -119,12 +163,23 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   const queryClient = useQueryClient();
   const [rangeStart, setRangeStart] = useState(() => mondayOf(new Date()));
   const [status, setStatus] = useState('');
+  const [professionalFilter, setProfessionalFilter] = useState('');
+  const professionals = useProfessionals().data?.profesionales ?? [];
   const rangeEnd = useMemo(() => addDays(rangeStart, 6), [rangeStart]);
   const turnsQuery = useQuery({
-    queryKey: ['admin-turns', rangeStart, rangeEnd, status],
+    queryKey: ['admin-turns', rangeStart, rangeEnd, status, professionalFilter],
     queryFn: () => apiRequest<{ turnos: AdminTurn[] }>(
-      `/admin/turnos?desde=${rangeStart}&hasta=${rangeEnd}${status ? `&estado=${status}` : ''}`,
+      `/admin/turnos?desde=${rangeStart}&hasta=${rangeEnd}${status ? `&estado=${status}` : ''}${professionalFilter ? `&profesional=${professionalFilter}` : ''}`,
     ),
+  });
+  const outcomeMutation = useMutation({
+    mutationFn: ({ id, estado }: { id: number; estado: 'completado' | 'ausente' }) => apiRequest(`/admin/turnos/${id}/estado`, {
+      method: 'PATCH',
+      body: JSON.stringify({ estado }),
+    }),
+    onSuccess: (_result, { estado }) => onFeedback({ message: estado === 'completado' ? 'Turno marcado como atendido.' : 'Turno marcado como ausente.', error: false }),
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-turns'] }),
   });
   const cancelMutation = useMutation({
     mutationFn: (turnId: number) => apiRequest<{ refundStatus: string }>(`/admin/turnos/${turnId}/cancelar`, { method: 'POST' }),
@@ -163,9 +218,18 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
             <option value="confirmado">Confirmado</option>
             <option value="expirado">Vencido</option>
             <option value="cancelado">Cancelado</option>
-            <option value="completado">Completado</option>
+            <option value="completado">Atendido</option>
+            <option value="ausente">Ausente</option>
           </select>
         </label>
+        {professionals.length > 1 && (
+          <label className="field inline-field"><span>Profesional</span>
+            <select value={professionalFilter} onChange={(event) => setProfessionalFilter(event.target.value)}>
+              <option value="">Todos</option>
+              {professionals.map((pro) => <option key={pro.id} value={pro.id}>{pro.nombre}</option>)}
+            </select>
+          </label>
+        )}
         <span className="muted small">{formatShortDate(rangeStart)} — {formatShortDate(rangeEnd)}</span>
       </div>
       {turnsQuery.isPending && <Loading label="Cargando agenda..." />}
@@ -180,7 +244,7 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
                 <div className="admin-turn-time">{formatClock(turn.inicio)}<small>{formatClock(turn.fin)}</small></div>
                 <div className="admin-turn-main">
                   <div className="admin-turn-title"><h4>{turn.cliente_nombre}</h4><StatusTag state={turn.estado} /></div>
-                  <p>{turn.servicio} · {turn.cliente_email}{turn.cliente_telefono ? ` · ${turn.cliente_telefono}` : ''}</p>
+                  <p>{turn.servicio} · con {turn.profesional} · {turn.cliente_email}{turn.cliente_telefono ? ` · ${turn.cliente_telefono}` : ''}</p>
                   {turn.datos_extra?.notas != null && <p className="admin-note">Nota: {String(turn.datos_extra.notas)}</p>}
                   <div className="admin-turn-meta">
                     <span>Total <strong>{formatARS(turn.precio_total)}</strong></span>
@@ -188,7 +252,13 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
                     {turn.pago_estado && <span>Pago <strong>{humanize(turn.pago_estado)}</strong></span>}
                   </div>
                 </div>
-                {['confirmado', 'esperandoConfirmacion'].includes(turn.estado) && (
+                {turn.estado === 'confirmado' && new Date(turn.inicio).getTime() <= Date.now() && (
+                  <div className="admin-outcome">
+                    <button className="button button-secondary" type="button" disabled={outcomeMutation.isPending} onClick={() => outcomeMutation.mutate({ id: turn.id, estado: 'completado' })}>Atendido</button>
+                    <button className="button button-secondary" type="button" disabled={outcomeMutation.isPending} onClick={() => outcomeMutation.mutate({ id: turn.id, estado: 'ausente' })}>No vino</button>
+                  </div>
+                )}
+                {['confirmado', 'esperandoConfirmacion'].includes(turn.estado) && new Date(turn.inicio).getTime() > Date.now() && (
                   <button
                     className="button button-secondary admin-cancel"
                     type="button"
@@ -237,7 +307,10 @@ function ServicesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
       onFeedback({ message: 'Servicio guardado.', error: false });
     },
     onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-services'] }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin-services'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin-professionals'] });
+    },
   });
   const deactivateMutation = useMutation({
     mutationFn: (id: number) => apiRequest(`/admin/servicios/${id}`, { method: 'DELETE' }),
@@ -288,7 +361,7 @@ function ServicesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
         event.preventDefault();
         saveMutation.mutate();
       }}>
-        <SectionTitle title={editing ? 'Editar servicio' : 'Nuevo servicio'} description="La seña fija no puede ser mayor al precio." />
+        <SectionTitle title={editing ? 'Editar servicio' : 'Nuevo servicio'} description="La seña fija no puede ser mayor al precio. Un servicio nuevo queda asignado a todos los profesionales." />
         <TextInput label="Nombre" value={draft.nombre} onChange={(value) => setDraft({ ...draft, nombre: value })} required />
         <label className="field"><span>Descripción</span><textarea rows={2} maxLength={2000} value={draft.descripcion} onChange={(event) => setDraft({ ...draft, descripcion: event.target.value })} /></label>
         <div className="two-fields">
@@ -310,6 +383,9 @@ function ServicesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
 function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<number | null>(null);
+  const professionals = useProfessionals().data?.profesionales ?? [];
+  const [professionalId, setProfessionalId] = useState('');
+  const selectedProfessional = professionalId || String(professionals[0]?.id ?? '');
   const [day, setDay] = useState('1');
   const [start, setStart] = useState('09:00');
   const [end, setEnd] = useState('13:00');
@@ -321,7 +397,7 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   const saveMutation = useMutation({
     mutationFn: () => apiRequest<{ horario: Schedule }>(editing ? `/admin/horarios/${editing}` : '/admin/horarios', {
       method: editing ? 'PUT' : 'POST',
-      body: JSON.stringify({ dia_semana: Number(day), inicio: start, fin: end, activo: active }),
+      body: JSON.stringify({ profesional_id: Number(selectedProfessional), dia_semana: Number(day), inicio: start, fin: end, activo: active }),
     }),
     onSuccess: () => {
       reset();
@@ -336,7 +412,7 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
     onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-schedules'] }),
   });
-  const schedules = schedulesQuery.data?.horarios ?? [];
+  const schedules = (schedulesQuery.data?.horarios ?? []).filter((schedule) => String(schedule.profesional_id) === selectedProfessional);
   function reset() {
     setEditing(null);
     setDay('1');
@@ -346,6 +422,7 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   }
   function edit(schedule: Schedule) {
     setEditing(schedule.id);
+    setProfessionalId(String(schedule.profesional_id));
     setDay(String(schedule.dia_semana));
     setStart(schedule.inicio);
     setEnd(schedule.fin);
@@ -355,7 +432,20 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   return (
     <section className="admin-section admin-manage-grid">
       <div>
-        <SectionTitle title="Horarios de atención" description="Podés agregar varios tramos en un mismo día, por ejemplo mañana y tarde." />
+        <SectionTitle title="Horarios de atención" description="Cada profesional tiene sus horarios. Podés cargar varios tramos en un día, por ejemplo mañana y tarde." />
+        {professionals.length === 0 && <EmptyBox message="Primero cargá un profesional en la pestaña Profesionales." />}
+        {professionals.length > 0 && (
+          <div className="chip-row" role="tablist" aria-label="Profesional">
+            {professionals.map((pro) => (
+              <button
+                key={pro.id}
+                type="button"
+                className={`chip ${String(pro.id) === selectedProfessional ? 'active' : ''}`}
+                onClick={() => { setProfessionalId(String(pro.id)); setEditing(null); }}
+              >{pro.nombre}{!pro.activo ? ' (inactivo)' : ''}</button>
+            ))}
+          </div>
+        )}
         {schedulesQuery.isPending && <Loading label="Cargando horarios..." />}
         {schedulesQuery.isError && <ErrorBox message={errorMessage(schedulesQuery.error)} onRetry={() => void schedulesQuery.refetch()} />}
         <div className="manage-list">
@@ -373,18 +463,18 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
               </div>
             </article>
           ))}
-          {!schedulesQuery.isPending && schedules.length === 0 && <EmptyBox message="No hay horarios de atención configurados." />}
+          {!schedulesQuery.isPending && professionals.length > 0 && schedules.length === 0 && <EmptyBox message="Este profesional todavía no tiene horarios, así que no aparece para reservar." />}
         </div>
       </div>
       <form className="panel admin-form" onSubmit={(event) => { event.preventDefault(); saveMutation.mutate(); }}>
-        <SectionTitle title={editing ? 'Editar tramo' : 'Agregar tramo'} description="La hora final debe ser posterior a la inicial." />
+        <SectionTitle title={editing ? 'Editar tramo' : 'Agregar tramo'} description={`Para ${professionals.find((pro) => String(pro.id) === selectedProfessional)?.nombre ?? 'el profesional elegido'}.`} />
         <label className="field"><span>Día</span><select value={day} onChange={(event) => setDay(event.target.value)}>{weekdays.map((name, index) => <option value={index} key={name}>{name}</option>)}</select></label>
         <div className="two-fields">
           <TextInput label="Desde" type="time" value={start} onChange={setStart} required />
           <TextInput label="Hasta" type="time" value={end} onChange={setEnd} required />
         </div>
         <label className="check-field"><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> Horario activo</label>
-        <button className="button button-primary button-full" disabled={saveMutation.isPending}>{saveMutation.isPending ? 'Guardando...' : editing ? 'Guardar cambios' : 'Agregar horario'}</button>
+        <button className="button button-primary button-full" disabled={saveMutation.isPending || !selectedProfessional}>{saveMutation.isPending ? 'Guardando...' : editing ? 'Guardar cambios' : 'Agregar horario'}</button>
         {editing !== null && <button className="button button-secondary button-full" type="button" onClick={reset}>Cancelar edición</button>}
       </form>
     </section>
@@ -393,9 +483,15 @@ function SchedulesPanel({ onFeedback }: { onFeedback: SetFeedback }) {
 
 function BlocksPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   const queryClient = useQueryClient();
+  const professionals = useProfessionals().data?.profesionales ?? [];
   const [editing, setEditing] = useState<number | null>(null);
   const [type, setType] = useState<Block['tipo']>('feriado');
-  const [date, setDate] = useState(dateInputValue(new Date()));
+  const [professionalId, setProfessionalId] = useState('');
+  const [fullDay, setFullDay] = useState(true);
+  const [fromDate, setFromDate] = useState(dateInputValue(new Date()));
+  const [toDate, setToDate] = useState(dateInputValue(new Date()));
+  const [fromTime, setFromTime] = useState('13:00');
+  const [toTime, setToTime] = useState('14:00');
   const [description, setDescription] = useState('');
   const [active, setActive] = useState(true);
   const blocksQuery = useQuery({
@@ -403,10 +499,21 @@ function BlocksPanel({ onFeedback }: { onFeedback: SetFeedback }) {
     queryFn: () => apiRequest<{ bloqueos: Block[] }>('/admin/bloqueos'),
   });
   const saveMutation = useMutation({
-    mutationFn: () => apiRequest<{ bloqueo: Block }>(editing ? `/admin/bloqueos/${editing}` : '/admin/bloqueos', {
-      method: editing ? 'PUT' : 'POST',
-      body: JSON.stringify({ tipo: type, fecha: date, descripcion: description.trim() || null, activo: active }),
-    }),
+    mutationFn: () => {
+      const desde = new Date(`${fromDate}T${fullDay ? '00:00' : fromTime}:00`);
+      const hasta = fullDay ? new Date(`${addDays(toDate, 1)}T00:00:00`) : new Date(`${toDate}T${toTime}:00`);
+      return apiRequest<{ bloqueo: Block }>(editing ? `/admin/bloqueos/${editing}` : '/admin/bloqueos', {
+        method: editing ? 'PUT' : 'POST',
+        body: JSON.stringify({
+          tipo: type,
+          profesional_id: professionalId ? Number(professionalId) : null,
+          desde: desde.toISOString(),
+          hasta: hasta.toISOString(),
+          descripcion: description.trim() || null,
+          activo: active,
+        }),
+      });
+    },
     onSuccess: () => {
       reset();
       onFeedback({ message: 'Bloqueo guardado.', error: false });
@@ -424,28 +531,44 @@ function BlocksPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   function reset() {
     setEditing(null);
     setType('feriado');
-    setDate(dateInputValue(new Date()));
+    setProfessionalId('');
+    setFullDay(true);
+    setFromDate(dateInputValue(new Date()));
+    setToDate(dateInputValue(new Date()));
+    setFromTime('13:00');
+    setToTime('14:00');
     setDescription('');
     setActive(true);
   }
   function edit(block: Block) {
+    const from = new Date(block.desde);
+    const until = new Date(block.hasta);
+    const isFullDay = from.getHours() === 0 && from.getMinutes() === 0 && until.getHours() === 0 && until.getMinutes() === 0;
     setEditing(block.id);
     setType(block.tipo);
-    setDate(block.fecha);
+    setProfessionalId(block.profesional_id ? String(block.profesional_id) : '');
+    setFullDay(isFullDay);
+    setFromDate(dateInputValue(from));
+    setToDate(dateInputValue(isFullDay ? new Date(until.getTime() - 86_400_000) : until));
+    setFromTime(timeValue(from));
+    setToTime(timeValue(until));
     setDescription(block.descripcion ?? '');
     setActive(block.activo);
   }
   return (
     <section className="admin-section admin-manage-grid">
       <div>
-        <SectionTitle title="Bloqueos de agenda" description="Los bloqueos activos impiden que se reserven turnos en esa fecha." />
+        <SectionTitle title="Bloqueos de agenda" description="Cortá días enteros o solo un rango de horas, para todo el local o para un profesional." />
         {blocksQuery.isPending && <Loading label="Cargando bloqueos..." />}
         {blocksQuery.isError && <ErrorBox message={errorMessage(blocksQuery.error)} onRetry={() => void blocksQuery.refetch()} />}
         <div className="manage-list">
           {blocks.map((block) => (
             <article className={`manage-card ${!block.activo ? 'inactive' : ''}`} key={block.id}>
               <div className="manage-card-main">
-                <div><strong>{blockTypeLabel(block.tipo)}</strong><small>{formatShortDate(block.fecha)}{block.descripcion ? ` · ${block.descripcion}` : ''}</small></div>
+                <div>
+                  <strong>{blockTypeLabel(block.tipo)} · {block.profesional ?? 'Todo el local'}</strong>
+                  <small>{formatRange(block.desde, block.hasta)}{block.descripcion ? ` · ${block.descripcion}` : ''}</small>
+                </div>
                 <span className={`status-tag ${block.activo ? 'tag-active' : 'tag-muted'}`}>{block.activo ? 'Activo' : 'Inactivo'}</span>
               </div>
               <div className="manage-actions">
@@ -460,13 +583,248 @@ function BlocksPanel({ onFeedback }: { onFeedback: SetFeedback }) {
         </div>
       </div>
       <form className="panel admin-form" onSubmit={(event) => { event.preventDefault(); saveMutation.mutate(); }}>
-        <SectionTitle title={editing ? 'Editar bloqueo' : 'Agregar bloqueo'} description="Elegí la fecha que no tendrá disponibilidad." />
-        <label className="field"><span>Tipo</span><select value={type} onChange={(event) => setType(event.target.value as Block['tipo'])}><option value="feriado">Feriado</option><option value="vacaciones">Vacaciones</option><option value="descanso">Descanso</option></select></label>
-        <TextInput label="Fecha" type="date" value={date} onChange={setDate} required />
+        <SectionTitle title={editing ? 'Editar bloqueo' : 'Agregar bloqueo'} description="Los turnos que ya están reservados no se tocan." />
+        <div className="two-fields">
+          <label className="field"><span>Tipo</span><select value={type} onChange={(event) => setType(event.target.value as Block['tipo'])}><option value="feriado">Feriado</option><option value="vacaciones">Vacaciones</option><option value="descanso">Descanso</option></select></label>
+          <label className="field"><span>¿A quién afecta?</span>
+            <select value={professionalId} onChange={(event) => setProfessionalId(event.target.value)}>
+              <option value="">Todo el local</option>
+              {professionals.map((pro) => <option key={pro.id} value={pro.id}>{pro.nombre}</option>)}
+            </select>
+          </label>
+        </div>
+        <label className="check-field"><input type="checkbox" checked={fullDay} onChange={(event) => setFullDay(event.target.checked)} /> Días completos</label>
+        <div className="two-fields">
+          <TextInput label="Desde el día" type="date" value={fromDate} onChange={(value) => { setFromDate(value); if (value > toDate) setToDate(value); }} required />
+          <TextInput label="Hasta el día" type="date" min={fromDate} value={toDate} onChange={setToDate} required />
+        </div>
+        {!fullDay && (
+          <div className="two-fields">
+            <TextInput label="Desde la hora" type="time" value={fromTime} onChange={setFromTime} required />
+            <TextInput label="Hasta la hora" type="time" value={toTime} onChange={setToTime} required />
+          </div>
+        )}
         <label className="field"><span>Descripción (opcional)</span><textarea rows={2} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
         {editing !== null && <label className="check-field"><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> Bloqueo activo</label>}
         <button className="button button-primary button-full" disabled={saveMutation.isPending}>{saveMutation.isPending ? 'Guardando...' : editing ? 'Guardar cambios' : 'Crear bloqueo'}</button>
         {editing !== null && <button className="button button-secondary button-full" type="button" onClick={reset}>Cancelar edición</button>}
+      </form>
+    </section>
+  );
+}
+
+function useProfessionals() {
+  return useQuery({
+    queryKey: ['admin-professionals'],
+    queryFn: () => apiRequest<{ profesionales: Professional[] }>('/admin/profesionales'),
+  });
+}
+
+function ProfessionalsPanel({ onFeedback }: { onFeedback: SetFeedback }) {
+  const queryClient = useQueryClient();
+  const professionalsQuery = useProfessionals();
+  const servicesQuery = useQuery({
+    queryKey: ['admin-services'],
+    queryFn: () => apiRequest<{ servicios: Service[] }>('/admin/servicios'),
+  });
+  const services = (servicesQuery.data?.servicios ?? []).filter((service) => service.activo);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [order, setOrder] = useState('0');
+  const [active, setActive] = useState(true);
+  const [serviceIds, setServiceIds] = useState<number[] | null>(null);
+  const selectedServices = serviceIds ?? services.map((service) => service.id);
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin-professionals'] });
+    void queryClient.invalidateQueries({ queryKey: ['admin-services'] });
+  };
+  const saveMutation = useMutation({
+    mutationFn: () => apiRequest(editing ? `/admin/profesionales/${editing}` : '/admin/profesionales', {
+      method: editing ? 'PUT' : 'POST',
+      body: JSON.stringify({
+        nombre: name,
+        descripcion: description.trim() || null,
+        orden: Number(order) || 0,
+        activo: active,
+        servicios: selectedServices,
+      }),
+    }),
+    onSuccess: () => {
+      reset();
+      onFeedback({ message: 'Profesional guardado. Acordate de cargarle horarios.', error: false });
+    },
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: invalidate,
+  });
+  const deactivateMutation = useMutation({
+    mutationFn: (id: number) => apiRequest(`/admin/profesionales/${id}`, { method: 'DELETE' }),
+    onSuccess: () => onFeedback({ message: 'Profesional desactivado. Sus turnos ya reservados siguen en pie.', error: false }),
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: invalidate,
+  });
+  const professionals = professionalsQuery.data?.profesionales ?? [];
+  const serviceName = (id: number) => (servicesQuery.data?.servicios ?? []).find((service) => service.id === id)?.nombre;
+
+  function reset() {
+    setEditing(null);
+    setName('');
+    setDescription('');
+    setOrder('0');
+    setActive(true);
+    setServiceIds(null);
+  }
+  function edit(pro: Professional) {
+    setEditing(pro.id);
+    setName(pro.nombre);
+    setDescription(pro.descripcion ?? '');
+    setOrder(String(pro.orden));
+    setActive(pro.activo);
+    setServiceIds(pro.servicios);
+  }
+  function toggleService(id: number) {
+    setServiceIds(selectedServices.includes(id) ? selectedServices.filter((value) => value !== id) : [...selectedServices, id]);
+  }
+
+  return (
+    <section className="admin-section admin-manage-grid">
+      <div>
+        <SectionTitle title="Profesionales" description="Quiénes atienden y qué servicios hace cada uno. Los clientes pueden elegir con quién o dejar que se asigne solo." />
+        {professionalsQuery.isPending && <Loading label="Cargando profesionales..." />}
+        {professionalsQuery.isError && <ErrorBox message={errorMessage(professionalsQuery.error)} onRetry={() => void professionalsQuery.refetch()} />}
+        <div className="manage-list">
+          {professionals.map((pro) => (
+            <article className={`manage-card ${!pro.activo ? 'inactive' : ''}`} key={pro.id}>
+              <div className="manage-card-main">
+                <div>
+                  <strong>{pro.nombre}</strong>
+                  <small>{pro.servicios.length === 0 ? 'Sin servicios asignados' : pro.servicios.map(serviceName).filter(Boolean).join(', ')}</small>
+                </div>
+                <span className={`status-tag ${pro.activo ? 'tag-active' : 'tag-muted'}`}>{pro.activo ? 'Activo' : 'Inactivo'}</span>
+              </div>
+              {pro.descripcion && <p>{pro.descripcion}</p>}
+              <div className="manage-actions">
+                <button className="text-button" type="button" onClick={() => edit(pro)}>Editar</button>
+                {pro.activo && <button className="text-button danger-text" type="button" onClick={() => {
+                  if (window.confirm(`¿Desactivar a ${pro.nombre}? Deja de aparecer para nuevas reservas.`)) deactivateMutation.mutate(pro.id);
+                }}>Desactivar</button>}
+              </div>
+            </article>
+          ))}
+          {!professionalsQuery.isPending && professionals.length === 0 && <EmptyBox message="Todavía no cargaste profesionales." />}
+        </div>
+      </div>
+      <form className="panel admin-form" onSubmit={(event) => { event.preventDefault(); saveMutation.mutate(); }}>
+        <SectionTitle title={editing ? 'Editar profesional' : 'Nuevo profesional'} description="Después cargale sus horarios en la pestaña Horarios." />
+        <TextInput label="Nombre" value={name} onChange={setName} minLength={2} maxLength={120} required />
+        <label className="field"><span>Descripción (opcional)</span><textarea rows={2} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Ej.: especialista en color" /></label>
+        <TextInput label="Orden en la lista" type="number" min="0" max="1000" value={order} onChange={setOrder} />
+        <fieldset className="field">
+          <span>Servicios que hace</span>
+          {services.length === 0 && <small className="muted">Todavía no hay servicios activos.</small>}
+          {services.map((service) => (
+            <label className="check-field" key={service.id}>
+              <input type="checkbox" checked={selectedServices.includes(service.id)} onChange={() => toggleService(service.id)} /> {service.nombre}
+            </label>
+          ))}
+        </fieldset>
+        {editing !== null && <label className="check-field"><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> Profesional activo</label>}
+        <button className="button button-primary button-full" disabled={saveMutation.isPending}>{saveMutation.isPending ? 'Guardando...' : editing ? 'Guardar cambios' : 'Agregar profesional'}</button>
+        {editing !== null && <button className="button button-secondary button-full" type="button" onClick={reset}>Cancelar edición</button>}
+      </form>
+    </section>
+  );
+}
+
+function LocalPanel({ onFeedback }: { onFeedback: SetFeedback }) {
+  const queryClient = useQueryClient();
+  const negocioQuery = useQuery({
+    queryKey: ['admin-negocio'],
+    queryFn: () => apiRequest<{ negocio: Negocio; mercadoPago: MercadoPagoStatus }>('/admin/negocio'),
+  });
+  const [draft, setDraft] = useState<{ nombre: string; slug: string; direccion: string; telefono: string } | null>(null);
+  const negocio = negocioQuery.data?.negocio;
+  const mp = negocioQuery.data?.mercadoPago;
+  const values = draft ?? (negocio ? {
+    nombre: negocio.nombre,
+    slug: negocio.slug,
+    direccion: negocio.direccion ?? '',
+    telefono: negocio.telefono ?? '',
+  } : null);
+  const saveMutation = useMutation({
+    mutationFn: () => apiRequest('/admin/negocio', {
+      method: 'PUT',
+      body: JSON.stringify({
+        nombre: values?.nombre ?? '',
+        slug: values?.slug ?? '',
+        direccion: values?.direccion.trim() || null,
+        telefono: values?.telefono.trim() || null,
+      }),
+    }),
+    onSuccess: () => {
+      setDraft(null);
+      onFeedback({ message: 'Datos del local guardados.', error: false });
+    },
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-negocio'] }),
+  });
+  const connectMutation = useMutation({
+    mutationFn: () => apiRequest<{ url: string }>('/admin/mercadopago/conectar', { method: 'POST' }),
+    onSuccess: ({ url }) => window.location.assign(url),
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+  });
+  const disconnectMutation = useMutation({
+    mutationFn: () => apiRequest('/admin/mercadopago/desconectar', { method: 'POST' }),
+    onSuccess: () => onFeedback({ message: 'Mercado Pago desconectado. No se van a poder tomar reservas hasta que lo vuelvas a conectar.', error: false }),
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-negocio'] }),
+  });
+
+  if (negocioQuery.isPending) return <Loading label="Cargando tu local..." />;
+  if (negocioQuery.isError) return <ErrorBox message={errorMessage(negocioQuery.error)} onRetry={() => void negocioQuery.refetch()} />;
+  if (!values || !negocio || !mp) return <EmptyBox message="No encontramos los datos del local." />;
+  const link = publicLink(negocio.slug);
+
+  return (
+    <section className="admin-section admin-manage-grid">
+      <div>
+        <SectionTitle title="Link de reservas" description="Compartilo en Instagram, WhatsApp o donde quieras." />
+        <div className="panel link-box">
+          <a href={`/${negocio.slug}`} target="_blank" rel="noreferrer">{link}</a>
+          <button className="button button-secondary" type="button" onClick={() => {
+            void navigator.clipboard?.writeText(link).then(
+              () => onFeedback({ message: 'Link copiado.', error: false }),
+              () => onFeedback({ message: 'No se pudo copiar. Copialo a mano.', error: true }),
+            );
+          }}>Copiar</button>
+        </div>
+        <SectionTitle title="Mercado Pago" description="Las señas se cobran en la cuenta de Mercado Pago del local." />
+        <div className="panel mp-box">
+          {mp.conectado ? (
+            <>
+              <p><strong>Conectado</strong>{mp.cuenta ? ` · cuenta ${mp.cuenta}` : ''}{mp.conectadoEn ? ` · desde ${formatDateTime(mp.conectadoEn)}` : ''}</p>
+              <button className="button button-secondary" type="button" disabled={disconnectMutation.isPending} onClick={() => {
+                if (window.confirm('¿Desconectar Mercado Pago? Mientras esté desconectado no se pueden reservar turnos.')) disconnectMutation.mutate();
+              }}>Desconectar</button>
+            </>
+          ) : (
+            <>
+              <p>Todavía no conectaste tu cuenta. Sin esto, los clientes no pueden pagar la seña.</p>
+              {mp.modoPrueba && <p className="muted small">Modo prueba: mientras tanto se usa la cuenta de prueba del servidor.</p>}
+              {mp.disponible
+                ? <button className="button button-primary" type="button" disabled={connectMutation.isPending} onClick={() => connectMutation.mutate()}>{connectMutation.isPending ? 'Abriendo...' : 'Conectar Mercado Pago'}</button>
+                : <p className="muted small">La conexión con Mercado Pago todavía no está configurada en el servidor.</p>}
+            </>
+          )}
+        </div>
+      </div>
+      <form className="panel admin-form" onSubmit={(event) => { event.preventDefault(); saveMutation.mutate(); }}>
+        <SectionTitle title="Datos del local" description="Si cambiás el link, el anterior deja de funcionar." />
+        <TextInput label="Nombre" value={values.nombre} onChange={(value) => setDraft({ ...values, nombre: value })} minLength={2} maxLength={120} required />
+        <TextInput label="Link" value={values.slug} onChange={(value) => setDraft({ ...values, slug: value.toLowerCase() })} minLength={3} maxLength={60} pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?" required />
+        <TextInput label="Dirección" value={values.direccion} onChange={(value) => setDraft({ ...values, direccion: value })} maxLength={200} />
+        <TextInput label="Teléfono" type="tel" value={values.telefono} onChange={(value) => setDraft({ ...values, telefono: value })} maxLength={40} />
+        <button className="button button-primary button-full" disabled={saveMutation.isPending || draft === null}>{saveMutation.isPending ? 'Guardando...' : 'Guardar cambios'}</button>
       </form>
     </section>
   );
@@ -580,7 +938,8 @@ function StatusTag({ state }: { state: TurnState }) {
     confirmado: 'Confirmado',
     expirado: 'Vencido',
     cancelado: 'Cancelado',
-    completado: 'Completado',
+    completado: 'Atendido',
+    ausente: 'Ausente',
   };
   return <span className={`status-tag status-${state}`}>{labels[state]}</span>;
 }
@@ -635,4 +994,17 @@ function blockTypeLabel(type: Block['tipo']): string {
 
 function humanize(value: string): string {
   return value.replaceAll('_', ' ');
+}
+
+function publicLink(slug: string): string {
+  return `${window.location.origin}/${slug}`;
+}
+
+function timeValue(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatRange(from: string, until: string): string {
+  const format = new Intl.DateTimeFormat('es-AR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return `${format.format(new Date(from))} → ${format.format(new Date(until))}`;
 }

@@ -7,6 +7,8 @@ import {
   Routes,
   useLocation,
   useNavigate,
+  useParams,
+  useSearchParams,
 } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AdminPage } from './AdminPage.js';
@@ -14,10 +16,12 @@ import {
   ApiError,
   apiRequest,
   dateInputValue,
+  DEFAULT_TIME_ZONE,
   formatARS,
+  formatClock,
   formatDateTime,
 } from './api.js';
-import type { ApiUser, AvailableSlot, CustomerTurn, Service } from './api.js';
+import type { ApiUser, AvailableSlot, CustomerTurn, NegocioPublic } from './api.js';
 
 interface AuthContextValue {
   user: ApiUser | null;
@@ -67,18 +71,22 @@ export function App() {
         {authError && <div className="global-error" role="alert">{authError}</div>}
         <main className="main-content">
           <Routes>
-            <Route path="/" element={<RoleRoute role="cliente"><BookingPage /></RoleRoute>} />
+            <Route path="/" element={<LandingPage />} />
             <Route path="/login" element={<AuthPage mode="login" />} />
             <Route path="/registro" element={<AuthPage mode="registro" />} />
+            <Route path="/registrar-negocio" element={<RegisterBusinessPage />} />
+            <Route path="/recuperar" element={<RecoverPasswordPage />} />
+            <Route path="/restablecer" element={<ResetPasswordPage />} />
             <Route path="/mis-turnos" element={<RoleRoute role="cliente"><MyTurnsPage /></RoleRoute>} />
             <Route path="/turno/ok" element={<PaymentResultPage kind="ok" />} />
             <Route path="/turno/error" element={<PaymentResultPage kind="error" />} />
             <Route path="/turno/pendiente" element={<PaymentResultPage kind="pendiente" />} />
-            <Route path="/admin" element={<RoleRoute role="admin"><AdminPlaceholder /></RoleRoute>} />
+            <Route path="/admin" element={<RoleRoute role="admin"><AdminPage /></RoleRoute>} />
+            <Route path="/:slug" element={<BookingPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Routes>
         </main>
-        <footer className="footer">Atención con cita previa · Córdoba, Argentina</footer>
+        <footer className="footer">Turnos online para peluquerías</footer>
       </div>
     </AuthContext.Provider>
   );
@@ -96,7 +104,7 @@ function Header() {
       await apiRequest('/auth/logout', { method: 'POST' });
       setUser(null);
       await queryClient.clear();
-      navigate('/login');
+      navigate('/');
     } catch (error) {
       setLogoutError(errorMessage(error));
     }
@@ -104,12 +112,11 @@ function Header() {
 
   return (
     <header className="topbar">
-      <Link className="brand" to={user?.rol === 'admin' ? '/admin' : '/'}>
-        <span className="brand-mark">B</span>
-        <span><strong>BARBERÍA</strong><small>TURNOS ONLINE</small></span>
+      <Link className="brand" to={user?.rol === 'admin' ? '/admin' : user ? '/mis-turnos' : '/'}>
+        <span className="brand-mark">T</span>
+        <span><strong>{APP_NAME}</strong><small>TURNOS ONLINE</small></span>
       </Link>
       <nav className="nav-links" aria-label="Navegación principal">
-        {user?.rol === 'cliente' && <Link to="/">Reservar</Link>}
         {user?.rol === 'cliente' && <Link to="/mis-turnos">Mis turnos</Link>}
         {user?.rol === 'admin' && <Link to="/admin">Administración</Link>}
         {!user && <Link to="/login">Ingresar</Link>}
@@ -130,7 +137,7 @@ function RoleRoute({ role, children }: { role: ApiUser['rol']; children: ReactNo
   const location = useLocation();
   if (loading) return <LoadingPanel label="Verificando sesión..." />;
   if (!user) return <Navigate to="/login" state={{ from: location.pathname }} replace />;
-  if (user.rol !== role) return <Navigate to={user.rol === 'admin' ? '/admin' : '/'} replace />;
+  if (user.rol !== role) return <Navigate to={homeFor(user)} replace />;
   return children;
 }
 
@@ -143,7 +150,7 @@ function AuthPage({ mode }: { mode: 'login' | 'registro' }) {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  if (user) return <Navigate to={user.rol === 'admin' ? '/admin' : from ?? '/'} replace />;
+  if (user) return <Navigate to={user.rol === 'admin' ? '/admin' : from ?? homeFor(user)} replace />;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -167,7 +174,7 @@ function AuthPage({ mode }: { mode: 'login' | 'registro' }) {
         body: JSON.stringify(payload),
       });
       setUser(result.user);
-      navigate(result.user.rol === 'admin' ? '/admin' : from ?? '/', { replace: true });
+      navigate(result.user.rol === 'admin' ? '/admin' : from ?? homeFor(result.user), { replace: true });
     } catch (submitError) {
       setError(errorMessage(submitError));
     } finally {
@@ -178,9 +185,9 @@ function AuthPage({ mode }: { mode: 'login' | 'registro' }) {
   return (
     <section className="auth-layout">
       <div className="auth-art">
-        <span className="eyebrow">BARBERÍA · CÓRDOBA</span>
-        <h1>Tu próximo<br /><em>corte empieza acá.</em></h1>
-        <p>Elegí tu servicio, encontrá el horario que te quede cómodo y reservá en minutos.</p>
+        <span className="eyebrow">TURNOS ONLINE</span>
+        <h1>Tu próximo<br /><em>turno, en un minuto.</em></h1>
+        <p>Elegí el servicio, quién te atiende y el horario que te quede cómodo.</p>
         <div className="auth-art-line" />
       </div>
       <form className="panel auth-card" onSubmit={submit}>
@@ -195,6 +202,7 @@ function AuthPage({ mode }: { mode: 'login' | 'registro' }) {
         <button className="button button-primary button-full" disabled={submitting}>
           {submitting ? 'Un momento...' : isRegister ? 'Crear mi cuenta' : 'Ingresar'}
         </button>
+        {!isRegister && <p className="form-switch"><Link to="/recuperar">¿Olvidaste tu contraseña?</Link></p>}
         <p className="form-switch">
           {isRegister ? '¿Ya tenés una cuenta? ' : '¿Todavía no tenés cuenta? '}
           <Link to={isRegister ? '/login' : '/registro'}>{isRegister ? 'Ingresá' : 'Registrate'}</Link>
@@ -211,6 +219,10 @@ function Field(props: {
   autoComplete?: string;
   required?: boolean;
   minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  placeholder?: string;
+  hint?: string;
 }) {
   return (
     <label className="field">
@@ -221,62 +233,79 @@ function Field(props: {
         autoComplete={props.autoComplete}
         required={props.required}
         minLength={props.minLength}
+        maxLength={props.maxLength}
+        pattern={props.pattern}
+        placeholder={props.placeholder}
       />
+      {props.hint && <small className="muted">{props.hint}</small>}
     </label>
   );
 }
 
 function BookingPage() {
+  const { slug = '' } = useParams();
   const { user } = useAuth();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const [serviceId, setServiceId] = useState<number | null>(null);
+  const [professionalId, setProfessionalId] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState('');
   const [selectedSlot, setSelectedSlot] = useState<AvailableSlot | null>(null);
   const [month, setMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [phone, setPhone] = useState(user?.telefono ?? '');
   const [notes, setNotes] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
-  const [hold, setHold] = useState<{ turnId: number; expiresAt: string; initPoint: string } | null>(null);
+  const [hold, setHold] = useState<{ turnId: number; expiresAt: string; initPoint: string; professional: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const monthText = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
+  const base = `/negocios/${encodeURIComponent(slug)}`;
+  const professionalParam = professionalId ? `&profesional=${professionalId}` : '';
 
-  const servicesQuery = useQuery({
-    queryKey: ['services'],
-    queryFn: () => apiRequest<{ servicios: Service[] }>('/servicios'),
+  const negocioQuery = useQuery({
+    queryKey: ['negocio', slug],
+    queryFn: () => apiRequest<NegocioPublic>(base),
+    retry: (count, error) => !(error instanceof ApiError && error.status === 404) && count < 2,
   });
-  const services = servicesQuery.data?.servicios ?? [];
+  const negocio = negocioQuery.data?.negocio;
+  const timeZone = negocio?.zona_horaria ?? DEFAULT_TIME_ZONE;
+  const services = negocioQuery.data?.servicios ?? [];
+  const professionals = negocioQuery.data?.profesionales ?? [];
   const selectedService = services.find((service) => service.id === serviceId);
+  const professionalsForService = professionals.filter((pro) => serviceId !== null && pro.servicios.includes(serviceId));
+  const selectedProfessional = professionals.find((pro) => pro.id === professionalId);
+
   const daysQuery = useQuery({
-    queryKey: ['available-days', serviceId, monthText],
-    queryFn: () => apiRequest<{ dias: string[] }>(`/agenda/dias?servicio=${serviceId}&mes=${monthText}`),
+    queryKey: ['available-days', slug, serviceId, professionalId, monthText],
+    queryFn: () => apiRequest<{ dias: string[] }>(`${base}/agenda/dias?servicio=${serviceId}&mes=${monthText}${professionalParam}`),
     enabled: serviceId !== null,
   });
   const slotsQuery = useQuery({
-    queryKey: ['available-slots', serviceId, selectedDate],
-    queryFn: () => apiRequest<{ horarios: AvailableSlot[] }>(`/agenda/horarios?servicio=${serviceId}&fecha=${selectedDate}`),
+    queryKey: ['available-slots', slug, serviceId, professionalId, selectedDate],
+    queryFn: () => apiRequest<{ horarios: AvailableSlot[] }>(`${base}/agenda/horarios?servicio=${serviceId}&fecha=${selectedDate}${professionalParam}`),
     enabled: serviceId !== null && selectedDate.length > 0 && !hold,
     refetchInterval: 30_000,
   });
   const bookingMutation = useMutation({
     mutationFn: () => apiRequest<{
-      turno: { id: number; holdExpiraEn: string };
+      turno: { id: number; holdExpiraEn: string; profesional: string };
       initPoint: string;
-    }>('/turnos', {
+    }>(`${base}/turnos`, {
       method: 'POST',
       body: JSON.stringify({
         servicioId: serviceId,
+        profesionalId: professionalId,
         inicio: selectedSlot?.inicio,
         datosExtra: { telefono: phone || undefined, notas: notes || undefined },
       }),
     }),
     onSuccess: ({ turno, initPoint }) => {
-      setHold({ turnId: turno.id, expiresAt: turno.holdExpiraEn, initPoint });
+      setHold({ turnId: turno.id, expiresAt: turno.holdExpiraEn, initPoint, professional: turno.profesional });
       setFormError(null);
     },
     onError: async (error) => {
       if (error instanceof ApiError && error.status === 409) {
         setFormError('Ese turno ya no está disponible. Actualizamos los horarios para que elijas otro.');
-        await queryClient.invalidateQueries({ queryKey: ['available-slots', serviceId, selectedDate] });
+        await queryClient.invalidateQueries({ queryKey: ['available-slots', slug] });
       } else {
         setFormError(errorMessage(error));
       }
@@ -293,29 +322,52 @@ function BookingPage() {
       && !slots.some((slot) => new Date(slot.inicio).getTime() === new Date(selectedSlot.inicio).getTime())
     ) {
       setSelectedSlot(null);
-      setFormError('El horario seleccionado dejó de estar disponible. Elegí otro horario.');
+      setFormError('El horario que elegiste dejó de estar disponible. Elegí otro.');
     }
   }, [selectedSlot, slots, slotsQuery.isSuccess]);
 
-  function chooseService(id: number) {
-    setServiceId(id);
+  useEffect(() => {
+    if (negocio) document.title = `${negocio.nombre} · Reservá tu turno`;
+  }, [negocio]);
+
+  function resetSchedule() {
     setSelectedDate('');
     setSelectedSlot(null);
     setFormError(null);
   }
 
+  function chooseService(id: number) {
+    setServiceId(id);
+    const stillValid = professionals.some((pro) => pro.id === professionalId && pro.servicios.includes(id));
+    if (!stillValid) setProfessionalId(null);
+    resetSchedule();
+  }
+
+  function chooseProfessional(id: number | null) {
+    setProfessionalId(id);
+    resetSchedule();
+  }
+
   function expireHold() {
     setHold(null);
     setSelectedSlot(null);
-    setNotice('La retención venció. Elegí nuevamente un horario disponible.');
+    setNotice('Se venció el tiempo para pagar. Elegí de nuevo un horario disponible.');
     void queryClient.invalidateQueries({ queryKey: ['available-slots'] });
   }
+
+  if (negocioQuery.isPending) return <LoadingPanel label="Cargando el local..." />;
+  if (negocioQuery.isError) {
+    if (negocioQuery.error instanceof ApiError && negocioQuery.error.status === 404) return <NotFoundPage />;
+    return <ErrorPanel message={errorMessage(negocioQuery.error)} onRetry={() => void negocioQuery.refetch()} />;
+  }
+  if (!negocio) return <NotFoundPage />;
 
   if (hold) {
     return (
       <HoldPanel
         expiresAt={hold.expiresAt}
         turnId={hold.turnId}
+        professional={hold.professional}
         onExpire={expireHold}
         onPay={() => window.location.assign(hold.initPoint)}
       />
@@ -333,21 +385,22 @@ function BookingPage() {
       return { key: date, date, day };
     }),
   ];
+  const slotProfessional = selectedSlot && !professionalId && selectedSlot.profesionales.length === 1
+    ? professionals.find((pro) => pro.id === selectedSlot.profesionales[0])
+    : undefined;
 
   return (
     <section className="booking-page">
       <div className="page-heading">
         <span className="eyebrow">RESERVAS ONLINE</span>
-        <h1>Reservá tu turno</h1>
-        <p>Un buen corte empieza eligiendo el momento justo.</p>
+        <h1>{negocio.nombre}</h1>
+        <p>{negocio.direccion ?? 'Elegí el servicio, quién te atiende y el horario que te quede cómodo.'}</p>
       </div>
       {notice && <div className="alert alert-info" role="status">{notice}</div>}
       <div className="booking-grid">
         <div className="booking-main">
-          <StepCard number="01" title="Elegí tu servicio" hint="Seleccioná el servicio que querés realizarte">
-            {servicesQuery.isPending ? <LoadingPanel label="Cargando servicios..." compact /> : null}
-            {servicesQuery.isError && <ErrorPanel message={errorMessage(servicesQuery.error)} onRetry={() => void servicesQuery.refetch()} />}
-            {!servicesQuery.isPending && !servicesQuery.isError && services.length === 0 && <EmptyPanel message="Todavía no hay servicios disponibles." />}
+          <StepCard number="01" title="Elegí el servicio" hint="Tocá el que te quieras hacer">
+            {services.length === 0 && <EmptyPanel message="Este local todavía no cargó servicios para reservar online." />}
             <div className="service-grid">
               {services.map((service) => (
                 <button
@@ -367,21 +420,50 @@ function BookingPage() {
             </div>
           </StepCard>
 
-          <StepCard number="02" title="Día y horario" hint="Los días con disponibilidad aparecen resaltados">
+          <StepCard number="02" title="¿Con quién?" hint="Si te da igual, te asignamos a quien esté libre">
+            {!serviceId && <EmptyPanel message="Primero elegí un servicio." />}
+            {serviceId && (
+              <div className="pro-grid">
+                <button
+                  className={`pro-card ${professionalId === null ? 'selected' : ''}`}
+                  type="button"
+                  aria-pressed={professionalId === null}
+                  onClick={() => chooseProfessional(null)}
+                >
+                  <span className="pro-avatar" aria-hidden="true">★</span>
+                  <strong>Cualquiera</strong>
+                  <small>Más horarios disponibles</small>
+                </button>
+                {professionalsForService.map((pro) => (
+                  <button
+                    className={`pro-card ${professionalId === pro.id ? 'selected' : ''}`}
+                    key={pro.id}
+                    type="button"
+                    aria-pressed={professionalId === pro.id}
+                    onClick={() => chooseProfessional(pro.id)}
+                  >
+                    <span className="pro-avatar" aria-hidden="true">{pro.nombre.charAt(0).toUpperCase()}</span>
+                    <strong>{pro.nombre}</strong>
+                    {pro.descripcion && <small>{pro.descripcion}</small>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </StepCard>
+
+          <StepCard number="03" title="Día y horario" hint="Los días con lugar aparecen resaltados">
             {!serviceId && <EmptyPanel message="Primero elegí un servicio para ver los días disponibles." />}
             {serviceId && (
               <>
                 <div className="calendar-top">
                   <button className="icon-button" type="button" aria-label="Mes anterior" onClick={() => {
                     setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1));
-                    setSelectedDate('');
-                    setSelectedSlot(null);
+                    resetSchedule();
                   }}>‹</button>
                   <strong>{new Intl.DateTimeFormat('es-AR', { month: 'long', year: 'numeric' }).format(month)}</strong>
                   <button className="icon-button" type="button" aria-label="Mes siguiente" onClick={() => {
                     setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1));
-                    setSelectedDate('');
-                    setSelectedSlot(null);
+                    resetSchedule();
                   }}>›</button>
                 </div>
                 {daysQuery.isPending && <LoadingPanel label="Buscando días disponibles..." compact />}
@@ -409,28 +491,24 @@ function BookingPage() {
                     );
                   })}
                 </div>
+                {!daysQuery.isPending && !daysQuery.isError && availableDays.length === 0 && (
+                  <EmptyPanel message="No hay lugar este mes. Probá con el mes siguiente u otro profesional." />
+                )}
                 {selectedDate && (
                   <div className="slot-section">
-                    <h3>Horarios para {new Intl.DateTimeFormat('es-AR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(new Date(`${selectedDate}T12:00:00Z`))}</h3>
+                    <h3>Horarios para el {formatLongDate(selectedDate)}</h3>
                     {slotsQuery.isFetching && <p className="muted small">Actualizando disponibilidad...</p>}
                     {slotsQuery.isError && <ErrorPanel message={errorMessage(slotsQuery.error)} onRetry={() => void slotsQuery.refetch()} />}
                     {!slotsQuery.isError && slots.length === 0 && !slotsQuery.isFetching && <EmptyPanel message="No quedan horarios para este día. Elegí otra fecha." />}
                     <div className="slot-grid">
-                      {slots.map((slot) => {
-                        const label = new Intl.DateTimeFormat('es-AR', {
-                          timeZone: 'America/Argentina/Cordoba',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        }).format(new Date(slot.inicio));
-                        return (
-                          <button
-                            className={`slot-button ${selectedSlot?.inicio === slot.inicio ? 'selected' : ''}`}
-                            key={slot.inicio}
-                            type="button"
-                            onClick={() => setSelectedSlot(slot)}
-                          >{label}</button>
-                        );
-                      })}
+                      {slots.map((slot) => (
+                        <button
+                          className={`slot-button ${selectedSlot?.inicio === slot.inicio ? 'selected' : ''}`}
+                          key={slot.inicio}
+                          type="button"
+                          onClick={() => setSelectedSlot(slot)}
+                        >{formatClock(slot.inicio, timeZone)}</button>
+                      ))}
                     </div>
                   </div>
                 )}
@@ -438,49 +516,62 @@ function BookingPage() {
             )}
           </StepCard>
 
-          <StepCard number="03" title="Detalles y pago" hint="Revisá los importes antes de continuar">
+          <StepCard number="04" title="Datos y pago" hint="Revisá los importes antes de seguir">
             {!selectedSlot || !selectedService
-              ? <EmptyPanel message="Elegí un día y horario para continuar." />
-              : (
-                <form className="details-form" onSubmit={(event) => {
-                  event.preventDefault();
-                  setFormError(null);
-                  bookingMutation.mutate();
-                }}>
-                  <label className="field">
-                    <span>Teléfono <small>(opcional)</small></span>
-                    <input type="tel" maxLength={40} value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+54 9 351..." />
-                  </label>
-                  <label className="field">
-                    <span>Notas <small>(opcional)</small></span>
-                    <textarea maxLength={1000} rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="¿Algo que debamos saber antes de tu turno?" />
-                  </label>
-                  <div className="price-breakdown">
-                    <span>Precio del servicio <strong>{formatARS(selectedService.precio)}</strong></span>
-                    <span>Seña ahora <strong>{formatARS(selectedService.monto_sena)}</strong></span>
-                    <span>Saldo en el local <strong>{formatARS(Number(selectedService.precio) - Number(selectedService.monto_sena))}</strong></span>
+              ? <EmptyPanel message="Elegí un día y un horario para seguir." />
+              : !user
+                ? (
+                  <div className="login-gate">
+                    <p>Para guardar el turno a tu nombre, ingresá o creá tu cuenta. Es un minuto.</p>
+                    <div className="result-actions">
+                      <Link className="button button-primary" to="/login" state={{ from: location.pathname }}>Ingresar</Link>
+                      <Link className="button button-secondary" to="/registro" state={{ from: location.pathname }}>Crear cuenta</Link>
+                    </div>
                   </div>
-                  {formError && <div className="alert alert-error" role="alert">{formError}</div>}
-                  <button className="button button-primary button-full" disabled={bookingMutation.isPending}>
-                    {bookingMutation.isPending ? 'Reservando...' : `Reservar y pagar seña · ${formatARS(selectedService.monto_sena)}`}
-                  </button>
-                  <p className="fine-print">Tu horario se retiene por unos minutos mientras completás el pago seguro.</p>
-                </form>
-              )}
+                )
+                : user.rol !== 'cliente'
+                  ? <EmptyPanel message="Estás con una cuenta de administración. Para reservar, entrá con una cuenta de cliente." />
+                  : (
+                    <form className="details-form" onSubmit={(event) => {
+                      event.preventDefault();
+                      setFormError(null);
+                      bookingMutation.mutate();
+                    }}>
+                      <label className="field">
+                        <span>Teléfono <small>(opcional)</small></span>
+                        <input type="tel" maxLength={40} value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+54 9 351..." />
+                      </label>
+                      <label className="field">
+                        <span>Notas <small>(opcional)</small></span>
+                        <textarea maxLength={1000} rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="¿Algo que tengan que saber antes de tu turno?" />
+                      </label>
+                      <div className="price-breakdown">
+                        <span>Precio del servicio <strong>{formatARS(selectedService.precio)}</strong></span>
+                        <span>Seña ahora <strong>{formatARS(selectedService.monto_sena)}</strong></span>
+                        <span>Saldo en el local <strong>{formatARS(Number(selectedService.precio) - Number(selectedService.monto_sena))}</strong></span>
+                      </div>
+                      {formError && <div className="alert alert-error" role="alert">{formError}</div>}
+                      <button className="button button-primary button-full" disabled={bookingMutation.isPending}>
+                        {bookingMutation.isPending ? 'Reservando...' : `Reservar y pagar seña · ${formatARS(selectedService.monto_sena)}`}
+                      </button>
+                      <p className="fine-print">Te guardamos el horario unos minutos mientras pagás con Mercado Pago.</p>
+                    </form>
+                  )}
           </StepCard>
         </div>
 
         <aside className="summary-card">
           <span className="eyebrow">RESUMEN</span>
           <h2>Tu visita</h2>
-          <div className="summary-line"><span>Cliente</span><strong>{user?.nombre}</strong></div>
+          <div className="summary-line"><span>Local</span><strong>{negocio.nombre}</strong></div>
           <div className="summary-line"><span>Servicio</span><strong>{selectedService?.nombre ?? 'A elegir'}</strong></div>
+          <div className="summary-line"><span>Profesional</span><strong>{selectedProfessional?.nombre ?? slotProfessional?.nombre ?? 'Cualquiera'}</strong></div>
           <div className="summary-line"><span>Fecha</span><strong>{selectedDate ? formatLocalDate(selectedDate) : 'A elegir'}</strong></div>
-          <div className="summary-line"><span>Horario</span><strong>{selectedSlot ? formatClock(selectedSlot.inicio) : 'A elegir'}</strong></div>
+          <div className="summary-line"><span>Horario</span><strong>{selectedSlot ? formatClock(selectedSlot.inicio, timeZone) : 'A elegir'}</strong></div>
           <div className="summary-divider" />
           <div className="summary-total"><span>Total</span><strong>{selectedService ? formatARS(selectedService.precio) : '—'}</strong></div>
           <div className="summary-deposit"><span>Seña para confirmar</span><strong>{selectedService ? formatARS(selectedService.monto_sena) : '—'}</strong></div>
-          <p className="fine-print">El saldo restante se abona en el local.</p>
+          <p className="fine-print">El resto se paga en el local. Podés cancelar hasta {negocio.horas_cancelacion} h antes.</p>
           <div className="secure-note"><span aria-hidden="true">✓</span> Pago seguro con Mercado Pago</div>
         </aside>
       </div>
@@ -502,11 +593,13 @@ function StepCard({ number, title, hint, children }: { number: string; title: st
 
 function HoldPanel({
   turnId,
+  professional,
   expiresAt,
   onExpire,
   onPay,
 }: {
   turnId: number;
+  professional: string;
   expiresAt: string;
   onExpire: () => void;
   onPay: () => void;
@@ -534,6 +627,7 @@ function HoldPanel({
         <h1>Tu turno está reservado</h1>
         <p>Completá el pago de la seña antes de que termine el tiempo para confirmar tu horario.</p>
         <div className="hold-details">Número de reserva <strong>#{turnId}</strong></div>
+        {professional && <div className="hold-details">Te atiende <strong>{professional}</strong></div>}
         <button className="button button-primary button-full" disabled={remaining === 0} onClick={onPay}>
           Continuar al pago seguro
         </button>
@@ -582,7 +676,7 @@ function MyTurnsPage() {
           <span className="empty-icon">✦</span>
           <h2>Todavía no tenés turnos</h2>
           <p>Cuando reserves, vas a poder ver acá el estado y los detalles de tu visita.</p>
-          <Link className="button button-primary" to="/">Reservar un turno</Link>
+          <p className="muted small">Para reservar, entrá al link que te pasó tu peluquería.</p>
         </div>
       )}
       <div className="turn-list">
@@ -604,10 +698,11 @@ function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean;
     confirmado: 'Confirmado',
     expirado: 'Vencido',
     cancelado: 'Cancelado',
-    completado: 'Completado',
+    completado: 'Atendido',
+    ausente: 'No asististe',
   };
   const cancellationDeadline = new Intl.DateTimeFormat('es-AR', {
-    timeZone: 'America/Argentina/Cordoba',
+    timeZone: turn.zona_horaria || DEFAULT_TIME_ZONE,
     day: 'numeric',
     month: 'long',
     hour: '2-digit',
@@ -617,10 +712,15 @@ function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean;
   return (
     <article className="panel turn-card">
       <div className="turn-card-head">
-        <div><span className="eyebrow">TURNO #{turn.id}</span><h2>{turn.servicio}</h2></div>
+        <div><span className="eyebrow">{turn.negocio.toUpperCase()} · TURNO #{turn.id}</span><h2>{turn.servicio}</h2></div>
         <span className={`status-badge status-${turn.estado}`}>{statusLabels[turn.estado]}</span>
       </div>
-      <p className="turn-date">{formatDateTime(turn.inicio)}</p>
+      <p className="turn-date">{formatDateTime(turn.inicio, turn.zona_horaria)}</p>
+      <p className="muted small">
+        {turn.profesional ? `Con ${turn.profesional}` : ''}
+        {turn.profesional && turn.negocio_direccion ? ' · ' : ''}
+        {turn.negocio_direccion ?? ''}
+      </p>
       <div className="turn-financials">
         <span>Total<strong>{formatARS(turn.precio_total)}</strong></span>
         <span>Seña<strong>{formatARS(turn.monto_sena)}</strong></span>
@@ -644,8 +744,9 @@ function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean;
         <p className="alert alert-info">El reembolso de la seña está pendiente.</p>
       )}
       {!isActive && turn.estado !== 'completado' && turn.pago_estado === 'refund_error' && (
-        <p className="alert alert-error">El reembolso de la seña no pudo confirmarse. Contactá con la barbería.</p>
+        <p className="alert alert-error">El reembolso de la seña no pudo confirmarse. Contactá con el local.</p>
       )}
+      {!isActive && <Link className="button button-secondary" to={`/${turn.negocio_slug}`}>Volver a reservar</Link>}
     </article>
   );
 }
@@ -679,15 +780,11 @@ function PaymentResultPage({ kind }: { kind: 'ok' | 'error' | 'pendiente' }) {
         <p>{content.message}</p>
         <div className="result-actions">
           <Link className="button button-primary" to="/mis-turnos">Ver mis turnos</Link>
-          <Link className="button button-secondary" to="/">Volver a reservar</Link>
+          <Link className="button button-secondary" to="/">Ir al inicio</Link>
         </div>
       </div>
     </section>
   );
-}
-
-function AdminPlaceholder() {
-  return <AdminPage />;
 }
 
 function NotFoundPage() {
@@ -727,14 +824,246 @@ function formatLocalDate(date: string): string {
     .format(new Date(`${date}T12:00:00Z`));
 }
 
-function formatClock(value: string): string {
-  return new Intl.DateTimeFormat('es-AR', {
-    timeZone: 'America/Argentina/Cordoba',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(value));
+function formatLongDate(date: string): string {
+  return new Intl.DateTimeFormat('es-AR', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' })
+    .format(new Date(`${date}T12:00:00Z`));
 }
 
 function humanizeStatus(status: string): string {
   return status.replaceAll('_', ' ');
+}
+
+const APP_NAME = (import.meta.env.VITE_APP_NAME as string | undefined)?.trim() || 'Turnos Peluquería';
+
+function homeFor(user: ApiUser): string {
+  return user.rol === 'admin' ? '/admin' : '/mis-turnos';
+}
+
+function slugify(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
+function LandingPage() {
+  const { user } = useAuth();
+  return (
+    <section className="content-page landing">
+      <div className="page-heading">
+        <span className="eyebrow">PARA PELUQUERÍAS</span>
+        <h1>Tu agenda online,<br /><em>con seña incluida.</em></h1>
+        <p>Cada local tiene su propio link para que sus clientes reserven solos, eligiendo servicio, profesional y horario. La seña se cobra con tu cuenta de Mercado Pago.</p>
+        <div className="result-actions">
+          {user?.rol === 'admin'
+            ? <Link className="button button-primary" to="/admin">Ir a mi panel</Link>
+            : <Link className="button button-primary" to="/registrar-negocio">Registrar mi peluquería</Link>}
+          {!user && <Link className="button button-secondary" to="/login">Ya tengo cuenta</Link>}
+          {user?.rol === 'cliente' && <Link className="button button-secondary" to="/mis-turnos">Ver mis turnos</Link>}
+        </div>
+      </div>
+      <div className="feature-grid">
+        <div className="panel feature"><strong>Varios profesionales</strong><p>Cada uno con sus horarios y los servicios que hace.</p></div>
+        <div className="panel feature"><strong>Seña con Mercado Pago</strong><p>El cobro va directo a la cuenta del local.</p></div>
+        <div className="panel feature"><strong>Menos ausencias</strong><p>El turno se confirma recién cuando se paga la seña.</p></div>
+      </div>
+      <p className="muted small">¿Venís a sacar un turno? Usá el link que te compartió tu peluquería.</p>
+    </section>
+  );
+}
+
+function RegisterBusinessPage() {
+  const { user, setUser } = useAuth();
+  const navigate = useNavigate();
+  const [name, setName] = useState('');
+  const [slug, setSlug] = useState('');
+  const [slugTouched, setSlugTouched] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  if (user?.rol === 'admin') return <Navigate to="/admin" replace />;
+  if (user) {
+    return (
+      <section className="panel empty-state">
+        <h1>Estás con una cuenta de cliente</h1>
+        <p>Para registrar un local, salí de tu cuenta y creá una nueva para administrarlo.</p>
+      </section>
+    );
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    const form = new FormData(event.currentTarget);
+    const text = (key: string) => String(form.get(key) ?? '').trim();
+    try {
+      const result = await apiRequest<{ user: ApiUser }>('/negocios', {
+        method: 'POST',
+        body: JSON.stringify({
+          negocio: {
+            nombre: name.trim(),
+            slug,
+            telefono: text('negocioTelefono') || undefined,
+            direccion: text('direccion') || undefined,
+          },
+          admin: {
+            nombre: text('nombre'),
+            email: text('email'),
+            password: String(form.get('password') ?? ''),
+            telefono: text('telefono') || undefined,
+          },
+        }),
+      });
+      setUser(result.user);
+      navigate('/admin?tab=local&bienvenida=1', { replace: true });
+    } catch (submitError) {
+      setError(errorMessage(submitError));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="auth-layout">
+      <div className="auth-art">
+        <span className="eyebrow">NUEVO LOCAL</span>
+        <h1>Registrá tu<br /><em>peluquería.</em></h1>
+        <p>En un par de minutos tenés tu link de reservas. Después cargás servicios, profesionales y horarios desde el panel.</p>
+        <div className="auth-art-line" />
+      </div>
+      <form className="panel auth-card" onSubmit={submit}>
+        <h2>Datos del local</h2>
+        <label className="field">
+          <span>Nombre del local</span>
+          <input required minLength={2} maxLength={120} value={name} onChange={(event) => {
+            setName(event.target.value);
+            if (!slugTouched) setSlug(slugify(event.target.value));
+          }} />
+        </label>
+        <label className="field">
+          <span>Tu link</span>
+          <input required minLength={3} maxLength={60} pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?" value={slug} onChange={(event) => {
+            setSlugTouched(true);
+            setSlug(event.target.value.toLowerCase());
+          }} />
+          <small className="muted">{window.location.origin}/{slug || 'tu-local'}</small>
+        </label>
+        <Field label="Dirección (opcional)" name="direccion" maxLength={200} />
+        <Field label="Teléfono del local (opcional)" name="negocioTelefono" type="tel" maxLength={40} />
+        <h2>Tu cuenta</h2>
+        <Field label="Tu nombre" name="nombre" autoComplete="name" minLength={2} required />
+        <Field label="Correo electrónico" name="email" type="email" autoComplete="email" required />
+        <Field label="Tu teléfono (opcional)" name="telefono" type="tel" autoComplete="tel" />
+        <Field label="Contraseña" name="password" type="password" autoComplete="new-password" minLength={8} required />
+        {error && <div className="alert alert-error" role="alert">{error}</div>}
+        <button className="button button-primary button-full" disabled={submitting}>
+          {submitting ? 'Creando...' : 'Crear mi local'}
+        </button>
+        <p className="form-switch">¿Ya tenés cuenta? <Link to="/login">Ingresá</Link></p>
+      </form>
+    </section>
+  );
+}
+
+function RecoverPasswordPage() {
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    const form = new FormData(event.currentTarget);
+    try {
+      await apiRequest('/auth/recuperar', {
+        method: 'POST',
+        body: JSON.stringify({ email: String(form.get('email') ?? '') }),
+      });
+      setSent(true);
+    } catch (submitError) {
+      setError(errorMessage(submitError));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="hold-layout">
+      <form className="panel auth-card" onSubmit={submit}>
+        <h2>Recuperar contraseña</h2>
+        {sent ? (
+          <>
+            <p>Si hay una cuenta con ese correo, te mandamos un link para crear una contraseña nueva. Vence en una hora.</p>
+            <Link className="button button-secondary" to="/login">Volver a ingresar</Link>
+          </>
+        ) : (
+          <>
+            <p className="muted">Te mandamos un link a tu correo para crear una contraseña nueva.</p>
+            <Field label="Correo electrónico" name="email" type="email" autoComplete="email" required />
+            {error && <div className="alert alert-error" role="alert">{error}</div>}
+            <button className="button button-primary button-full" disabled={submitting}>
+              {submitting ? 'Enviando...' : 'Enviarme el link'}
+            </button>
+          </>
+        )}
+      </form>
+    </section>
+  );
+}
+
+function ResetPasswordPage() {
+  const [params] = useSearchParams();
+  const token = params.get('token') ?? '';
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get('password') ?? '');
+    if (password !== String(form.get('confirm') ?? '')) {
+      setError('Las contraseñas no coinciden.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await apiRequest('/auth/restablecer', { method: 'POST', body: JSON.stringify({ token, password }) });
+      setDone(true);
+    } catch (submitError) {
+      setError(errorMessage(submitError));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="hold-layout">
+      <form className="panel auth-card" onSubmit={submit}>
+        <h2>Nueva contraseña</h2>
+        {!token && <div className="alert alert-error">El link no es válido. Pedí uno nuevo desde “¿Olvidaste tu contraseña?”.</div>}
+        {done ? (
+          <>
+            <p>Listo, ya podés ingresar con tu contraseña nueva.</p>
+            <Link className="button button-primary" to="/login">Ingresar</Link>
+          </>
+        ) : token && (
+          <>
+            <Field label="Contraseña nueva" name="password" type="password" autoComplete="new-password" minLength={8} required />
+            <Field label="Repetila" name="confirm" type="password" autoComplete="new-password" minLength={8} required />
+            {error && <div className="alert alert-error" role="alert">{error}</div>}
+            <button className="button button-primary button-full" disabled={submitting}>
+              {submitting ? 'Guardando...' : 'Guardar contraseña'}
+            </button>
+          </>
+        )}
+      </form>
+    </section>
+  );
 }

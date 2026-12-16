@@ -1,6 +1,6 @@
-# Turnos barbería
+# Turnos peluquería
 
-Este proyecto implementa por fases un sistema web de gestión de turnos para barbería. Incluye monorepo TypeScript, backend Express/PostgreSQL, pagos con Mercado Pago, notificaciones por outbox y un frontend React para el cliente.
+Sistema web de turnos para peluquerías, con varios locales en la misma instalación: cada local tiene su link de reservas (`/mi-local`), sus profesionales con horarios propios y su propia cuenta de Mercado Pago para cobrar la seña. Incluye monorepo TypeScript, backend Express/PostgreSQL, pagos con Mercado Pago, notificaciones por outbox y un frontend React para el cliente.
 
 ## Decisiones de diseño
 
@@ -47,7 +47,7 @@ Copy-Item frontend/.env.example frontend/.env
 ## Variables de entorno
 
 Copia los ejemplos y ajusta los valores según tu entorno. `VITE_API_URL` apunta al prefijo de la API y por defecto es `http://localhost:4000/api`.
-En producción, `JWT_SECRET` debe ser un secreto único de al menos 32 caracteres, `DB_PASSWORD` no puede quedar con el valor local de ejemplo, y Mercado Pago necesita `MP_ACCESS_TOKEN`, `MP_WEBHOOK_SECRET` y un `MP_NOTIFICATION_URL` público HTTPS. `FRONTEND_URL` también debe usar HTTPS.
+En producción, `JWT_SECRET` debe ser un secreto único de al menos 32 caracteres, `DB_PASSWORD` no puede quedar con el valor local de ejemplo, y Mercado Pago necesita `MP_CLIENT_ID`, `MP_CLIENT_SECRET`, `MP_OAUTH_REDIRECT_URL`, `TOKEN_ENCRYPTION_KEY`, `MP_WEBHOOK_SECRET` y un `MP_NOTIFICATION_URL` público HTTPS. `FRONTEND_URL` también debe usar HTTPS.
 
 ```bash
 cp backend/.env.example backend/.env
@@ -70,37 +70,43 @@ npm --workspace frontend run dev
 
 El backend queda en `http://localhost:4000` y Vite en `http://localhost:5173`.
 
-## API implementada hasta la Fase 8
+## Migraciones
 
-- `POST /api/auth/registro`: crea cuenta de cliente y establece cookie de sesión.
-- `POST /api/auth/login`: inicia sesión; limitado a 10 intentos cada 15 minutos por IP.
-- `POST /api/auth/logout`: elimina la cookie.
-- `GET /api/auth/me`: devuelve el usuario autenticado.
-- `GET /api/servicios`: devuelve servicios activos y monto de seña calculado.
-- `GET /api/admin/config` y `PUT /api/admin/config`: leer y modificar configuración; requieren sesión de administrador.
-- `GET /api/agenda/dias?servicio=ID&mes=YYYY-MM`: devuelve los días con horarios disponibles.
-- `GET /api/agenda/horarios?servicio=ID&fecha=YYYY-MM-DD`: devuelve los horarios disponibles para el día.
-- `POST /api/turnos`: requiere sesión, retiene el turno, crea una preferencia de Checkout Pro y responde `{ turno, initPoint }`. En caso de conflicto responde HTTP 409 con `Ese turno ya no está disponible`.
-- `GET /api/turnos/mios`: devuelve los turnos del cliente autenticado, sus importes y si todavía puede cancelarlos.
-- `POST /api/turnos/:id/cancelar`: cancela un turno propio respetando `horas_cancelacion` y reembolsa la seña por Mercado Pago.
-- `POST /api/webhooks/mercadopago`: valida la firma del webhook y consulta el pago directamente en Mercado Pago antes de procesarlo.
-- `GET/POST /api/admin/servicios`, `PUT/DELETE /api/admin/servicios/:id`: gestión de servicios; eliminar desactiva el servicio para preservar referencias históricas.
-- `GET/POST /api/admin/horarios`, `PUT/DELETE /api/admin/horarios/:id`: gestión de tramos de atención, incluso tramos partidos por día.
-- `GET/POST /api/admin/bloqueos`, `PUT/DELETE /api/admin/bloqueos/:id`: gestión de feriados, vacaciones y descansos.
-- `GET /api/admin/turnos?desde=YYYY-MM-DD&hasta=YYYY-MM-DD&estado=...`: agenda filtrable, con rango limitado a 90 días.
-- `GET /api/admin/notificaciones`: devuelve hasta 100 avisos de turnos y el total no leído; requiere administrador.
-- `PATCH /api/admin/notificaciones/:id/leida`: marca como leído un aviso del administrador.
-- `POST /api/admin/turnos/:id/cancelar`: permite al administrador cancelar un turno sin la restricción de plazo y reembolsa la seña cuando existe un pago aprobado.
+`npm run db:migrate` aplica en orden los archivos de `db/migrations/` y registra cuáles ya corrieron, así que se puede correr cada vez que se actualiza el código. `002_multi_local.sql` convierte una base existente: todos los datos viejos quedan en un local llamado `mi-peluqueria`, con un profesional que hereda los horarios.
+
+## API
+
+Públicas:
+
+- `POST /api/auth/registro`, `/login`, `/logout`, `GET /api/auth/me`.
+- `POST /api/auth/recuperar` (manda un link por email, siempre responde OK) y `POST /api/auth/restablecer` (`{ token, password }`, el link vence en una hora y sirve una vez).
+- `POST /api/negocios`: alta de un local con su primer administrador (`{ negocio: { nombre, slug, ... }, admin: { nombre, email, password } }`).
+- `GET /api/negocios/:slug`: datos públicos del local, servicios y profesionales.
+- `GET /api/negocios/:slug/agenda/dias?servicio=ID&mes=YYYY-MM[&profesional=ID]` y `.../agenda/horarios?servicio=ID&fecha=YYYY-MM-DD[&profesional=ID]`. Sin profesional, busca en cualquiera que haga el servicio.
+- `POST /api/negocios/:slug/turnos` (con sesión): `{ servicioId, profesionalId | null, inicio, datosExtra }`. Si `profesionalId` es null asigna al profesional libre con menos turnos ese día. 409 si el horario ya no está.
+- `GET /api/turnos/mios` y `POST /api/turnos/:id/cancelar`.
+- `POST /api/webhooks/mercadopago?negocio=ID` y `GET /api/mercadopago/oauth/callback`.
+
+Administración (sesión de admin, todo queda limitado a su local):
+
+- `GET/PUT /api/admin/negocio`, `POST /api/admin/mercadopago/conectar` y `/desconectar`.
+- `/api/admin/config`, `/servicios`, `/profesionales`, `/horarios` (por profesional), `/bloqueos` (rango de fecha y hora, para todo el local o un profesional).
+- `GET /api/admin/turnos?desde&hasta&estado&profesional`, `POST /api/admin/turnos/:id/cancelar`, `PATCH /api/admin/turnos/:id/estado` (`completado` o `ausente`, solo turnos confirmados que ya empezaron).
+- `GET /api/admin/notificaciones` y `PATCH /api/admin/notificaciones/:id/leida`.
 
 El job de expiración se ejecuta cada minuto y el worker del outbox cada 30 segundos al iniciar el backend. La confirmación de pago encola en la misma transacción el email para el cliente, el email al administrador y el aviso visible para el administrador; el webhook nunca envía correos directamente. Las cancelaciones también encolan sus avisos en la transacción. Si el reembolso de una cancelación falla, el turno queda cancelado, el pago registra `refund_error` y una nueva solicitud de cancelación reintenta el reembolso con la misma clave idempotente de Mercado Pago. Los emails se envían con Resend, con reintentos automáticos hasta cinco intentos. Configura `RESEND_API_KEY` y `EMAIL_FROM` para habilitarlos. WhatsApp tiene una interfaz y un stub explícito, sin envío real configurado.
 
-## Mercado Pago sandbox
+## Mercado Pago
 
-1. Crea una aplicación de prueba en Mercado Pago y agrega el access token sandbox a `MP_ACCESS_TOKEN` en `backend/.env`.
-2. Expón el puerto `4000` a internet con ngrok u otra herramienta de túnel, por ejemplo `ngrok http 4000`.
-3. Copia la URL HTTPS pública del túnel seguida de `/api/webhooks/mercadopago` a `MP_NOTIFICATION_URL`.
-4. Configura el mismo secreto de firma de la integración/webhook en `MP_WEBHOOK_SECRET`.
-5. Mantén `MP_SUCCESS_URL`, `MP_FAILURE_URL` y `MP_PENDING_URL` apuntando a las pantallas del frontend. Ejecuta la aplicación y prueba el flujo con las cuentas sandbox de comprador.
+Cada local cobra en su propia cuenta. Para eso:
+
+1. Creá una aplicación en el panel de desarrolladores de Mercado Pago y copiá su Client ID y Client Secret en `MP_CLIENT_ID` y `MP_CLIENT_SECRET`.
+2. En la aplicación, cargá como URL de redirección la misma que `MP_OAUTH_REDIRECT_URL` (termina en `/api/mercadopago/oauth/callback`).
+3. Generá `TOKEN_ENCRYPTION_KEY` con `openssl rand -base64 32`. Los tokens de cada local se guardan cifrados y se renuevan solos todas las noches.
+4. Exponé el backend con HTTPS (por ejemplo `ngrok http 4000`) y poné en `MP_NOTIFICATION_URL` esa URL seguida de `/api/webhooks/mercadopago`, con `MP_WEBHOOK_SECRET` igual al secreto de firma.
+5. El administrador de cada local entra a **Mi local** en el panel y toca **Conectar Mercado Pago**.
+
+En desarrollo, si un local no conectó su cuenta, se usa `MP_ACCESS_TOKEN` como cuenta de prueba. En producción un local sin Mercado Pago conectado no puede tomar reservas.
 
 Los medios offline `ticket` y `atm` se excluyen para que el pago se resuelva durante el período de retención. Los pagos aprobados se verifican consultando la API de Mercado Pago; notificaciones tardías, pagos con monto incorrecto y pagos asociados a un turno inválido se reembolsan. Los reembolsos usan clave de idempotencia por pago para que los webhooks repetidos puedan reintentar con seguridad.
 
@@ -129,25 +135,20 @@ Las cookies son `httpOnly`; para solicitudes del navegador que las usan, el clie
 | Administrador | `admin@turnos.test` | `Admin123!` |
 | Cliente | `cliente@turnos.test` | `Cliente123!` |
 
-## Frontend cliente
+## Frontend
 
-Con backend y base de datos activos, abre `http://localhost:5173`. El flujo incluye registro e inicio de sesión, selección de servicio, días y horarios disponibles, reserva con retención y cuenta regresiva, retorno desde Mercado Pago y consulta/cancelación de turnos. La disponibilidad horaria se actualiza automáticamente cada 30 segundos.
+- `/`: presentación y alta de locales (`/registrar-negocio`).
+- `/:slug`: reserva del cliente en ese local, eligiendo servicio, profesional (o “Cualquiera”), día y horario.
+- `/mis-turnos`: turnos del cliente en todos los locales, con cancelación.
+- `/recuperar` y `/restablecer`: recuperación de contraseña.
+- `/admin`: panel del local con agenda (filtro por profesional y botones Atendido / No vino), profesionales, servicios, horarios por profesional, bloqueos por rango de horas, Mi local (datos, link y Mercado Pago), reglas y avisos.
 
-## Panel administrativo
-
-Inicia sesión con una cuenta de rol `admin` y abre `/admin`. El panel incluye agenda semanal con filtro por estado, gestión de servicios (la eliminación los desactiva), horarios de atención con tramos partidos, bloqueos de fechas, configuración general y notificaciones. Los horarios superpuestos se rechazan y las acciones de cancelación solicitan reembolso cuando hay una seña aprobada. La API administrativa exige sesión y rol admin.
+El seed de desarrollo crea el local `peluqueria-demo` (abrí `http://localhost:5173/peluqueria-demo`) con Ana y Bruno como profesionales.
 
 El scheduler y el worker se inician automáticamente junto al backend: expiración de holds cada minuto y procesamiento del outbox cada 30 segundos.
 
-## Estado de fases
+## Estado
 
-- Fase 1: estructura inicial, configuración y base local.
-- Fase 2: autenticación, control de acceso, catálogo activo y configuración.
-- Fase 3: agenda, disponibilidad, reserva con protección de concurrencia y expiración de retenciones.
-- Fase 4: preferencias Checkout Pro, webhook firmado e idempotente y reembolsos.
-- Fase 5: outbox transaccional, worker de Resend, aviso visible para administración y stub de WhatsApp.
-- Fase 6: cancelaciones de cliente y administrador con notificaciones y reembolso de Mercado Pago.
-- Fase 7: frontend cliente, reserva guiada, autenticación, retorno de pago y gestión de “Mis turnos”.
-- Fase 8: panel admin con agenda, CRUD de servicios/horarios/bloqueos, configuración y notificaciones.
-- Fase 9: cierre de documentación, validación y endurecimiento de configuración de producción.
-- Proyecto completo. Para operación en producción, completa las variables de entorno seguras y ejecuta los tests de integración en una base PostgreSQL dedicada.
+- Base original: reservas con seña, webhook firmado, reembolsos, cancelaciones, avisos por email y panel admin.
+- Fase 1 (rama `fase-1-multi-local`): varios locales con link propio, varios profesionales con horarios propios, Mercado Pago por local, bloqueos por rango de horas, recuperación de contraseña, marcar ausentes y corrección de fallas.
+- Próximo: recordatorios por WhatsApp, reprogramar turnos, lista de espera y suscripción para los locales.
