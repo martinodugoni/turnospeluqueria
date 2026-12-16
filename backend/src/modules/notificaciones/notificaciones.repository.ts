@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 import { formatInTimeZone } from 'date-fns-tz';
 import { es } from 'date-fns/locale';
-import { env } from '../../config/env.js';
 import { pool } from '../../config/db.js';
 
 type TurnEvent = 'confirmado' | 'cancelado';
@@ -17,6 +16,9 @@ interface TurnNotificationData {
   monto_sena: string;
   saldo_local: string;
   horas_cancelacion: string | null;
+  negocio_id: number;
+  negocio_nombre: string;
+  zona_horaria: string;
 }
 
 export async function markExhaustedNotificationsFailed(): Promise<void> {
@@ -54,10 +56,12 @@ export async function enqueueTurnEvent(
   const result = await client.query<TurnNotificationData>(
     `SELECT t.id, u.id AS cliente_id, u.nombre AS cliente_nombre, u.email AS cliente_email,
             s.nombre AS servicio, t.inicio, t.precio_total, t.monto_sena, t.saldo_local,
-            (SELECT valor FROM config WHERE clave = 'horas_cancelacion') AS horas_cancelacion
+            (SELECT valor FROM config c WHERE c.negocio_id = t.negocio_id AND c.clave = 'horas_cancelacion') AS horas_cancelacion,
+            n.id AS negocio_id, n.nombre AS negocio_nombre, n.zona_horaria
      FROM turnos t
      JOIN usuarios u ON u.id = t.usuario_id
      JOIN servicios s ON s.id = t.servicio_id
+     JOIN negocios n ON n.id = t.negocio_id
      WHERE t.id = $1`,
     [turnId],
   );
@@ -67,23 +71,24 @@ export async function enqueueTurnEvent(
   const adminsResult = await client.query<AdminRecipient>(
     `SELECT id, nombre, email
      FROM usuarios
-     WHERE rol = 'admin' AND activo = TRUE
+     WHERE rol = 'admin' AND activo = TRUE AND negocio_id = $1
      ORDER BY id`,
+    [turn.negocio_id],
   );
   if (adminsResult.rows.length === 0) {
-    throw new Error('No hay administradores activos para recibir las notificaciones de turnos');
+    console.warn(`El local ${turn.negocio_id} no tiene administradores activos para avisarles del turno ${turn.id}`);
   }
 
-  const fecha = formatInTimeZone(turn.inicio, env.TZ, "EEEE d 'de' MMMM 'a las' HH:mm", { locale: es });
-  const dia = formatInTimeZone(turn.inicio, env.TZ, 'EEEE dd/MM', { locale: es });
-  const hora = formatInTimeZone(turn.inicio, env.TZ, 'HH:mm');
+  const fecha = formatInTimeZone(turn.inicio, turn.zona_horaria, "EEEE d 'de' MMMM 'a las' HH:mm", { locale: es });
+  const dia = formatInTimeZone(turn.inicio, turn.zona_horaria, 'EEEE dd/MM', { locale: es });
+  const hora = formatInTimeZone(turn.inicio, turn.zona_horaria, 'HH:mm');
   const montoTotal = formatCurrency(turn.precio_total);
   const montoSena = formatCurrency(turn.monto_sena);
   const saldo = formatCurrency(turn.saldo_local);
   const action = event === 'confirmado' ? 'confirmó' : 'canceló';
   const subject = event === 'confirmado'
-    ? `Turno confirmado - Barbería`
-    : `Turno cancelado - Barbería`;
+    ? `Turno confirmado - ${turn.negocio_nombre}`
+    : `Turno cancelado - ${turn.negocio_nombre}`;
   const clientBody = event === 'confirmado'
     ? [
       `Hola ${turn.cliente_nombre},`,
@@ -112,6 +117,7 @@ export async function enqueueTurnEvent(
 
   await enqueue(
     client,
+    turn.negocio_id,
     `turno:${turn.id}:${event}:cliente:${turn.cliente_id}:email`,
     'email',
     turn.cliente_email,
@@ -124,6 +130,7 @@ export async function enqueueTurnEvent(
   for (const admin of adminsResult.rows) {
     await enqueue(
       client,
+      turn.negocio_id,
       `turno:${turn.id}:${event}:admin:${admin.id}:email`,
       'email',
       admin.email,
@@ -142,6 +149,7 @@ export async function enqueueTurnEvent(
     );
     await enqueue(
       client,
+      turn.negocio_id,
       `turno:${turn.id}:${event}:admin:${admin.id}:panel`,
       'admin_panel',
       admin.email,
@@ -259,8 +267,35 @@ export async function markAdminNotificationRead(id: number, adminId: number): Pr
   return result.rowCount === 1;
 }
 
+/** Encola un email suelto (por ejemplo, el de recuperar la contraseña). */
+export async function enqueueEmail(input: {
+  negocioId?: number | null;
+  dedupeKey: string;
+  to: string;
+  subject: string;
+  body: string;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await enqueue(
+      client,
+      input.negocioId ?? null,
+      input.dedupeKey,
+      'email',
+      input.to,
+      input.subject,
+      input.body,
+      input.metadata ?? {},
+    );
+  } finally {
+    client.release();
+  }
+}
+
 async function enqueue(
   client: PoolClient,
+  negocioId: number | null,
   dedupeKey: string,
   type: 'email' | 'admin_panel',
   destination: string,
@@ -271,10 +306,10 @@ async function enqueue(
 ): Promise<void> {
   await client.query(
     `INSERT INTO notificaciones
-       (tipo, destino, asunto, cuerpo, estado, dedupe_key, metadata)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
+       (negocio_id, tipo, destino, asunto, cuerpo, estado, dedupe_key, metadata)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING`,
-    [type, destination, subject, body, state, dedupeKey, JSON.stringify(metadata)],
+    [negocioId, type, destination, subject, body, state, dedupeKey, JSON.stringify(metadata)],
   );
 }
 

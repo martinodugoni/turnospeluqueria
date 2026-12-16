@@ -4,6 +4,7 @@ import { enqueueTurnEvent } from '../notificaciones/notificaciones.repository.js
 export interface ApprovedPayment {
   paymentId: string;
   turnId: number;
+  negocioId: number;
   preferenceId: string | null;
   amount: number;
   currency: string;
@@ -42,8 +43,8 @@ export async function recordApprovedPayment(payment: ApprovedPayment): Promise<P
     }>(
       `SELECT id, estado, hold_expira_en, hold_expira_en > NOW() AS hold_active,
               monto_sena, mp_preference_id
-       FROM turnos WHERE id = $1 FOR UPDATE`,
-      [payment.turnId],
+       FROM turnos WHERE id = $1 AND negocio_id = $2 FOR UPDATE`,
+      [payment.turnId, payment.negocioId],
     );
     const turn = turnResult.rows[0];
     if (!turn) {

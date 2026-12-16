@@ -7,6 +7,8 @@ import dotenv from 'dotenv';
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 dotenv.config({ path: path.join(projectRoot, 'backend', '.env') });
 
+const migrationsDir = path.join(projectRoot, 'db', 'migrations');
+
 async function main() {
   const client = new pg.Client({
     host: process.env.DB_HOST ?? 'localhost',
@@ -17,17 +19,43 @@ async function main() {
   });
   await client.connect();
   try {
-    const schemaPath = path.join(projectRoot, 'db', 'schema.sql');
-    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    await client.query(schemaSql);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        nombre VARCHAR(200) PRIMARY KEY,
+        aplicada_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    // Evita que dos procesos migren a la vez.
+    await client.query('SELECT pg_advisory_lock(812734001)');
+
+    const applied = new Set(
+      (await client.query<{ nombre: string }>('SELECT nombre FROM schema_migrations')).rows.map((row) => row.nombre),
+    );
+    const files = fs.readdirSync(migrationsDir)
+      .filter((file) => /^\d{3}_.+\.sql$/.test(file))
+      .sort();
+
+    for (const file of files) {
+      if (applied.has(file)) continue;
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('INSERT INTO schema_migrations (nombre) VALUES ($1)', [file]);
+        await client.query('COMMIT');
+        console.log(`Migración aplicada: ${file}`);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw new Error(`Falló la migración ${file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
 
     if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
-      const seedPath = path.join(projectRoot, 'db', 'seed.sql');
-      const seedSql = fs.readFileSync(seedPath, 'utf8');
+      const seedSql = fs.readFileSync(path.join(projectRoot, 'db', 'seed.sql'), 'utf8');
       await client.query(seedSql);
-      console.log('Esquema aplicado y datos de desarrollo cargados.');
+      console.log('Base al día y datos de desarrollo cargados.');
     } else {
-      console.log('Esquema aplicado. Se omitieron las cuentas y datos seed de desarrollo.');
+      console.log('Base al día. Se omitieron las cuentas y datos de desarrollo.');
     }
   } finally {
     await client.end();

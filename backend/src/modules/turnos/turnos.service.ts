@@ -5,11 +5,13 @@ import type { z } from 'zod';
 
 type ReserveTurnInput = z.infer<typeof reserveTurnSchema>;
 
-export async function reserveTurn(userId: number, input: ReserveTurnInput) {
+export async function reserveTurn(userId: number, negocioId: number, input: ReserveTurnInput) {
   try {
     return await reserveTurnRepository({
       userId,
+      negocioId,
       serviceId: input.servicioId,
+      professionalId: input.profesionalId ?? null,
       startsAt: input.inicio,
       extra: input.datosExtra,
     });

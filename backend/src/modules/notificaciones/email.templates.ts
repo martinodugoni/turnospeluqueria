@@ -13,7 +13,7 @@ export function renderEmailHtml(subject: string, body: string): string {
           <tr><td>
             <h1 style="margin:0 0 24px;font-size:22px">${escapeHtml(subject)}</h1>
             ${paragraphs}
-            <p style="margin:24px 0 0;color:#71717a;font-size:13px">Barbería · Gestión de turnos</p>
+            <p style="margin:24px 0 0;color:#71717a;font-size:13px">Gestión de turnos</p>
           </td></tr>
         </table>
       </td></tr>

@@ -14,8 +14,20 @@ const envSchema = z.object({
   JWT_SECRET: z.string().default('development-only-change-this-secret-32'),
   JWT_EXPIRES_IN: z.string().default('7d'),
   FRONTEND_URL: z.string().default('http://localhost:5173'),
+  // Token de una cuenta propia: solo se usa en desarrollo para locales
+  // que todavía no conectaron su cuenta de Mercado Pago.
   MP_ACCESS_TOKEN: z.string().default(''),
   MP_WEBHOOK_SECRET: z.string().default(''),
+  // Aplicación de Mercado Pago de la plataforma, para que cada local
+  // conecte su propia cuenta (OAuth).
+  MP_CLIENT_ID: z.string().default(''),
+  MP_CLIENT_SECRET: z.string().default(''),
+  MP_OAUTH_REDIRECT_URL: z.string().url().or(z.literal('')).default(''),
+  MP_AUTH_URL: z.string().url().default('https://auth.mercadopago.com.ar/authorization'),
+  // Comisión opcional de la plataforma sobre cada seña (porcentaje).
+  MP_MARKETPLACE_FEE_PERCENT: z.coerce.number().min(0).max(50).default(0),
+  // Clave para cifrar los tokens de Mercado Pago de cada local (32 bytes en base64 o hex).
+  TOKEN_ENCRYPTION_KEY: z.string().default(''),
   MP_NOTIFICATION_URL: z.string().url().or(z.literal('')).default(''),
   MP_SUCCESS_URL: z.string().default('http://localhost:5173/turno/ok'),
   MP_FAILURE_URL: z.string().default('http://localhost:5173/turno/error'),
@@ -23,6 +35,10 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().default(''),
   EMAIL_FROM: z.string().default('no-reply@ejemplo.com'),
   TZ: z.string().default('America/Argentina/Cordoba'),
+  // Cantidad de proxies delante del backend (por ejemplo 1 detrás de un balanceador).
+  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
+  // Poné false en las copias extra del backend para que las tareas programadas corran en una sola.
+  RUN_JOBS: z.enum(['true', 'false']).default('true').transform((value) => value === 'true'),
 }).superRefine((values, context) => {
   if (values.NODE_ENV === 'production') {
     if (values.JWT_SECRET.length < 32 || values.JWT_SECRET === 'development-only-change-this-secret-32') {
@@ -32,12 +48,14 @@ const envSchema = z.object({
         message: 'En producción configura JWT_SECRET con un secreto propio de al menos 32 caracteres',
       });
     }
-    if (!values.MP_ACCESS_TOKEN) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['MP_ACCESS_TOKEN'],
-        message: 'En producción MP_ACCESS_TOKEN es obligatorio',
-      });
+    for (const key of ['MP_CLIENT_ID', 'MP_CLIENT_SECRET', 'MP_OAUTH_REDIRECT_URL', 'TOKEN_ENCRYPTION_KEY'] as const) {
+      if (!values[key]) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `En producción ${key} es obligatorio`,
+        });
+      }
     }
     if (!values.MP_WEBHOOK_SECRET) {
       context.addIssue({

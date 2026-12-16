@@ -14,13 +14,13 @@ export async function cancelCustomerTurn(turnId: number, userId: number): Promis
   return cancel(turnId, { userId, isAdmin: false });
 }
 
-export async function cancelAdminTurn(turnId: number): Promise<TurnCancellationResponse> {
-  return cancel(turnId, { isAdmin: true });
+export async function cancelAdminTurn(turnId: number, negocioId: number): Promise<TurnCancellationResponse> {
+  return cancel(turnId, { isAdmin: true, negocioId });
 }
 
 async function cancel(
   turnId: number,
-  input: { userId?: number; isAdmin: boolean },
+  input: { userId?: number; negocioId?: number; isAdmin: boolean },
 ): Promise<TurnCancellationResponse> {
   const result = await cancelTurn({ turnId, ...input });
   if (result.action === 'not_found') throw new HttpError(404, 'Turno no encontrado');
@@ -50,7 +50,7 @@ async function cancel(
   }
 
   try {
-    await refundPayment(result.paymentId);
+    await refundPayment(result.negocioId, result.paymentId);
     await updateRefundStatus(result.paymentId, 'refunded');
     return {
       turnId: result.turnId,

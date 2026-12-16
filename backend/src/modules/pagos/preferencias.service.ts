@@ -2,31 +2,40 @@ import { env } from '../../config/env.js';
 import { HttpError } from '../../middlewares/http-error.js';
 import type { ReservedTurn } from '../turnos/turnos.repository.js';
 import { expirePendingTurn, savePreferenceId } from '../turnos/turnos.repository.js';
-import { getMercadoPagoClients } from './mercadopago.client.js';
+import { getMercadoPagoForNegocio } from './mercadopago.client.js';
 
 export function assertCheckoutConfiguration(): void {
   if (!env.MP_NOTIFICATION_URL) {
-    throw new HttpError(503, 'Configura MP_NOTIFICATION_URL con la URL pública del webhook');
-  }
-  if (!env.MP_ACCESS_TOKEN) {
-    throw new HttpError(503, 'La integración con Mercado Pago no está configurada');
+    throw new HttpError(503, 'Configurá MP_NOTIFICATION_URL con la URL pública del webhook');
   }
 }
 
+/** URL del webhook con el local, para saber con qué cuenta consultar el pago. */
+export function notificationUrlFor(negocioId: number): string {
+  const url = new URL(env.MP_NOTIFICATION_URL);
+  url.searchParams.set('negocio', String(negocioId));
+  return url.toString();
+}
+
 export async function createTurnPreference(turn: ReservedTurn): Promise<string> {
-  const { preference } = getMercadoPagoClients();
   try {
-    const result = await preference.create({
+    const { clients, viaOAuth } = await getMercadoPagoForNegocio(turn.negocio_id);
+    const deposit = Number(turn.monto_sena);
+    const fee = viaOAuth && env.MP_MARKETPLACE_FEE_PERCENT > 0
+      ? Math.round(deposit * env.MP_MARKETPLACE_FEE_PERCENT) / 100
+      : undefined;
+
+    const result = await clients.preference.create({
       body: {
         items: [{
           id: String(turn.servicio_id),
-          title: `Seña de turno - ${turn.servicio_nombre}`,
+          title: `Seña de turno - ${turn.servicio_nombre} - ${turn.negocio_nombre}`,
           quantity: 1,
-          unit_price: Number(turn.monto_sena),
+          unit_price: deposit,
           currency_id: 'ARS',
         }],
         external_reference: String(turn.id),
-        notification_url: env.MP_NOTIFICATION_URL,
+        notification_url: notificationUrlFor(turn.negocio_id),
         back_urls: {
           success: env.MP_SUCCESS_URL,
           failure: env.MP_FAILURE_URL,
@@ -39,6 +48,7 @@ export async function createTurnPreference(turn: ReservedTurn): Promise<string> 
           excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }],
         },
         payer: { email: turn.cliente_email },
+        ...(fee ? { marketplace_fee: fee } : {}),
       },
     });
 
@@ -48,7 +58,7 @@ export async function createTurnPreference(turn: ReservedTurn): Promise<string> 
 
     const preferenceSaved = await savePreferenceId(turn.id, result.id);
     if (!preferenceSaved) {
-      throw new HttpError(409, 'La retención venció antes de iniciar el pago');
+      throw new HttpError(409, 'La reserva venció antes de iniciar el pago');
     }
     return env.NODE_ENV === 'production'
       ? result.init_point

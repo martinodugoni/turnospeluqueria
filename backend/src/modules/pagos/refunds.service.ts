@@ -1,7 +1,7 @@
-import { getMercadoPagoClients } from './mercadopago.client.js';
+import { getMercadoPagoForNegocio } from './mercadopago.client.js';
 
-export async function refundPayment(paymentId: string, amount?: number): Promise<void> {
-  const { refund } = getMercadoPagoClients();
+export async function refundPayment(negocioId: number, paymentId: string, amount?: number): Promise<void> {
+  const { refund } = (await getMercadoPagoForNegocio(negocioId)).clients;
   const requestOptions = { idempotencyKey: `turno-refund-${paymentId}` };
 
   let result;

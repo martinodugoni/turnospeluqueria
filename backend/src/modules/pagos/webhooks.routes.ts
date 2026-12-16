@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { WebhookSignatureValidator } from 'mercadopago';
 import { env } from '../../config/env.js';
+import { z } from 'zod';
 import { asyncHandler } from '../../middlewares/async-handler.js';
 import { HttpError } from '../../middlewares/http-error.js';
 import { requireWebhookConfiguration } from './mercadopago.client.js';
@@ -34,6 +35,11 @@ webhooksRouter.post('/mercadopago', asyncHandler(async (req, res) => {
     throw new HttpError(401, 'Firma de webhook inválida');
   }
 
-  await processPaymentNotification(dataId);
+  const negocio = z.coerce.number().int().positive().safeParse(req.query.negocio);
+  if (!negocio.success) {
+    throw new HttpError(400, 'La notificación no indica a qué local pertenece');
+  }
+
+  await processPaymentNotification(dataId, negocio.data);
   res.sendStatus(200);
 }));

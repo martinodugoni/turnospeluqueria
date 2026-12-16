@@ -2,8 +2,8 @@ import { pool } from '../../config/db.js';
 import { enqueueTurnEvent } from '../notificaciones/notificaciones.repository.js';
 
 export type CancellationResult =
-  | { action: 'cancelled'; turnId: number; paymentId: string | null }
-  | { action: 'already_cancelled'; turnId: number; paymentId: string | null }
+  | { action: 'cancelled'; turnId: number; negocioId: number; paymentId: string | null }
+  | { action: 'already_cancelled'; turnId: number; negocioId: number; paymentId: string | null }
   | { action: 'not_found' }
   | { action: 'not_cancellable'; state: string }
   | { action: 'outside_cancellation_window' };
@@ -11,6 +11,8 @@ export type CancellationResult =
 export async function cancelTurn(input: {
   turnId: number;
   userId?: number;
+  /** Local del administrador que cancela. */
+  negocioId?: number;
   isAdmin: boolean;
 }): Promise<CancellationResult> {
   const client = await pool.connect();
@@ -19,17 +21,21 @@ export async function cancelTurn(input: {
     const turnResult = await client.query<{
       id: number;
       usuario_id: number;
+      negocio_id: number;
       inicio: Date;
       estado: string;
     }>(
-      `SELECT id, usuario_id, inicio, estado
+      `SELECT id, usuario_id, negocio_id, inicio, estado
        FROM turnos
        WHERE id = $1
        FOR UPDATE`,
       [input.turnId],
     );
     const turn = turnResult.rows[0];
-    if (!turn || (!input.isAdmin && turn.usuario_id !== input.userId)) {
+    const allowed = turn && (input.isAdmin
+      ? turn.negocio_id === input.negocioId
+      : turn.usuario_id === input.userId);
+    if (!turn || !allowed) {
       await client.query('ROLLBACK');
       return { action: 'not_found' };
     }
@@ -58,6 +64,7 @@ export async function cancelTurn(input: {
       return {
         action: 'already_cancelled',
         turnId: turn.id,
+        negocioId: turn.negocio_id,
         paymentId: payment && ['approved', 'refund_pending', 'refund_error', 'refund_processing'].includes(payment.estado)
           ? payment.mp_payment_id
           : null,
@@ -70,7 +77,8 @@ export async function cancelTurn(input: {
 
     if (!input.isAdmin && turn.estado === 'confirmado') {
       const configResult = await client.query<{ valor: string; ahora: Date }>(
-        `SELECT valor, NOW() AS ahora FROM config WHERE clave = 'horas_cancelacion'`,
+        `SELECT config_int($1, 'horas_cancelacion', 24)::TEXT AS valor, NOW() AS ahora`,
+        [turn.negocio_id],
       );
       const cancellationHours = Number(configResult.rows[0]?.valor ?? 24);
       if (!Number.isSafeInteger(cancellationHours) || cancellationHours < 0 || cancellationHours > 720) {
@@ -108,7 +116,7 @@ export async function cancelTurn(input: {
 
     await enqueueTurnEvent(client, turn.id, 'cancelado');
     await client.query('COMMIT');
-    return { action: 'cancelled', turnId: turn.id, paymentId };
+    return { action: 'cancelled', turnId: turn.id, negocioId: turn.negocio_id, paymentId };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

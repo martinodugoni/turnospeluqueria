@@ -3,18 +3,40 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pool } from '../../config/db.js';
 import { recordApprovedPayment, updateRefundStatus } from '../pagos/pagos.repository.js';
 import { cancelTurn } from './cancelaciones.repository.js';
+import { markTurnOutcome } from '../admin/admin.repository.js';
 import { reserveTurn } from './turnos.repository.js';
 
 const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 
 describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas dedicada)', () => {
   const suffix = randomUUID();
+  const slug = `test-${suffix.slice(0, 8)}`;
+  let negocioId: number;
+  let otherNegocioId: number;
+  let professionalId: number;
   let service60Id: number;
   let service30Id: number;
   let userIds: number[] = [];
   let adminId: number;
-  let scheduleId: number;
+  let otherAdminId: number;
+  let date: string;
   let startsAt: string;
+
+  function reserve(userId: number, serviceId: number, start: string, professional: number | null = professionalId) {
+    return reserveTurn({ userId, negocioId, serviceId, professionalId: professional, startsAt: start, extra: {} });
+  }
+
+  async function setCancellationHours(hours: number) {
+    await pool.query(
+      `INSERT INTO config (negocio_id, clave, valor) VALUES ($1, 'horas_cancelacion', $2)
+       ON CONFLICT (negocio_id, clave) DO UPDATE SET valor = EXCLUDED.valor`,
+      [negocioId, String(hours)],
+    );
+  }
+
+  async function clearTurns() {
+    await pool.query('DELETE FROM turnos WHERE negocio_id = $1', [negocioId]);
+  }
 
   beforeAll(async () => {
     const now = new Date();
@@ -23,14 +45,25 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
     while (targetDate.getDay() === 0) {
       targetDate.setDate(targetDate.getDate() + 1);
     }
-    const date = targetDate.toISOString().slice(0, 10);
+    date = targetDate.toISOString().slice(0, 10);
     startsAt = new Date(`${date}T22:00:00-03:00`).toISOString();
 
+    const negocio = await pool.query<{ id: number }>(
+      `INSERT INTO negocios (slug, nombre) VALUES ($1, 'Local de prueba') RETURNING id`,
+      [slug],
+    );
+    negocioId = negocio.rows[0].id;
+    const other = await pool.query<{ id: number }>(
+      `INSERT INTO negocios (slug, nombre) VALUES ($1, 'Otro local de prueba') RETURNING id`,
+      [`${slug}-otro`],
+    );
+    otherNegocioId = other.rows[0].id;
+
     await pool.query(
-      `INSERT INTO config (clave, valor)
-       VALUES ('intervalo_grilla', '30'), ('dias_max_anticipacion', '30'),
-              ('tiempo_espera_retencion', '7')
-       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor`,
+      `INSERT INTO config (negocio_id, clave, valor)
+       VALUES ($1, 'intervalo_grilla', '30'), ($1, 'dias_max_anticipacion', '30'),
+              ($1, 'tiempo_espera_retencion', '7'), ($1, 'horas_cancelacion', '24')`,
+      [negocioId],
     );
 
     const user1 = await pool.query<{ id: number }>(
@@ -48,53 +81,57 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
     userIds = [user1.rows[0].id, user2.rows[0].id];
 
     const admin = await pool.query<{ id: number }>(
-      `INSERT INTO usuarios (nombre, email, password_hash, rol)
-       VALUES ('Admin integración', $1, 'integration-test', 'admin')
+      `INSERT INTO usuarios (nombre, email, password_hash, rol, negocio_id)
+       VALUES ('Admin integración', $1, 'integration-test', 'admin', $2)
        RETURNING id`,
-      [`admin-${suffix}@test.invalid`],
+      [`admin-${suffix}@test.invalid`, negocioId],
     );
     adminId = admin.rows[0].id;
+    const otherAdmin = await pool.query<{ id: number }>(
+      `INSERT INTO usuarios (nombre, email, password_hash, rol, negocio_id)
+       VALUES ('Admin de otro local', $1, 'integration-test', 'admin', $2)
+       RETURNING id`,
+      [`admin-otro-${suffix}@test.invalid`, otherNegocioId],
+    );
+    otherAdminId = otherAdmin.rows[0].id;
+
+    const professional = await pool.query<{ id: number }>(
+      `INSERT INTO profesionales (negocio_id, nombre) VALUES ($1, 'Profesional A') RETURNING id`,
+      [negocioId],
+    );
+    professionalId = professional.rows[0].id;
 
     const service60 = await pool.query<{ id: number }>(
-      `INSERT INTO servicios (nombre, duracion_min, precio, tipo_sena, valor_sena)
-       VALUES ($1, 60, 2000, 'fija', 500) RETURNING id`,
-      [`Servicio integración 60 ${suffix}`],
+      `INSERT INTO servicios (negocio_id, nombre, duracion_min, precio, tipo_sena, valor_sena)
+       VALUES ($1, $2, 60, 2000, 'fija', 500) RETURNING id`,
+      [negocioId, `Servicio integración 60 ${suffix}`],
     );
     const service30 = await pool.query<{ id: number }>(
-      `INSERT INTO servicios (nombre, duracion_min, precio, tipo_sena, valor_sena)
-       VALUES ($1, 30, 1000, 'fija', 250) RETURNING id`,
-      [`Servicio integración 30 ${suffix}`],
+      `INSERT INTO servicios (negocio_id, nombre, duracion_min, precio, tipo_sena, valor_sena)
+       VALUES ($1, $2, 30, 1000, 'fija', 250) RETURNING id`,
+      [negocioId, `Servicio integración 30 ${suffix}`],
     );
     service60Id = service60.rows[0].id;
     service30Id = service30.rows[0].id;
 
-    const schedule = await pool.query<{ id: number }>(
-      `INSERT INTO horarios_atencion (dia_semana, inicio, fin, activo)
-       VALUES (EXTRACT(DOW FROM $1::DATE)::SMALLINT, '22:00', '23:59', TRUE)
-       RETURNING id`,
-      [date],
+    await pool.query(
+      `INSERT INTO profesional_servicios (negocio_id, profesional_id, servicio_id)
+       VALUES ($1, $2, $3), ($1, $2, $4)`,
+      [negocioId, professionalId, service60Id, service30Id],
     );
-    scheduleId = schedule.rows[0].id;
+    await pool.query(
+      `INSERT INTO horarios_atencion (negocio_id, profesional_id, dia_semana, inicio, fin, activo)
+       VALUES ($1, $2, EXTRACT(DOW FROM $3::DATE)::SMALLINT, '22:00', '23:59', TRUE)`,
+      [negocioId, professionalId, date],
+    );
   });
 
   afterAll(async () => {
-    if (userIds.length > 0) {
-      await pool.query(
-        `DELETE FROM notificaciones
-         WHERE metadata->>'turnId' IN (
-           SELECT id::text FROM turnos WHERE usuario_id = ANY($1::INT[])
-         )`,
-        [userIds],
-      );
-      await pool.query('DELETE FROM turnos WHERE usuario_id = ANY($1::INT[])', [userIds]);
-      await pool.query('DELETE FROM usuarios WHERE id = ANY($1::INT[])', [userIds]);
-    }
-    if (adminId) await pool.query('DELETE FROM usuarios WHERE id = $1', [adminId]);
-    if (service60Id && service30Id) {
-      await pool.query('DELETE FROM servicios WHERE id = ANY($1::INT[])', [[service60Id, service30Id]]);
-    }
-    if (scheduleId) {
-      await pool.query('DELETE FROM horarios_atencion WHERE id = $1', [scheduleId]);
+    if (negocioId) {
+      await pool.query('DELETE FROM notificaciones WHERE negocio_id = ANY($1::INT[])', [[negocioId, otherNegocioId]]);
+      await pool.query('DELETE FROM turnos WHERE negocio_id = $1', [negocioId]);
+      await pool.query('DELETE FROM usuarios WHERE id = ANY($1::INT[])', [[...userIds, adminId, otherAdminId]]);
+      await pool.query('DELETE FROM negocios WHERE id = ANY($1::INT[])', [[negocioId, otherNegocioId]]);
     }
     await pool.end();
   });
@@ -102,12 +139,7 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
   it('permite solo una de 20 reservas concurrentes del mismo horario', async () => {
     const attempts = await Promise.allSettled(
       Array.from({ length: 20 }, (_, index) =>
-        reserveTurn({
-          userId: userIds[index % userIds.length],
-          serviceId: service60Id,
-          startsAt,
-          extra: {},
-        }),
+        reserve(userIds[index % userIds.length], service60Id, startsAt),
       ),
     );
 
@@ -119,24 +151,18 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
   });
 
   it('rechaza un servicio de 30 minutos que se superpone con uno de 60 minutos', async () => {
-    await pool.query(
-      'DELETE FROM turnos WHERE inicio = $1::TIMESTAMPTZ AND servicio_id = ANY($2::INT[])',
-      [startsAt, [service60Id, service30Id]],
-    );
-    await reserveTurn({ userId: userIds[0], serviceId: service60Id, startsAt, extra: {} });
+    await clearTurns();
+    await reserve(userIds[0], service60Id, startsAt);
 
     const overlappingStart = new Date(new Date(startsAt).getTime() + 30 * 60 * 1000).toISOString();
     await expect(
-      reserveTurn({ userId: userIds[1], serviceId: service30Id, startsAt: overlappingStart, extra: {} }),
+      reserve(userIds[1], service30Id, overlappingStart),
     ).rejects.toMatchObject({ code: '23P01' });
   });
 
   it('expira una retención vencida y permite tomar nuevamente el horario', async () => {
-    await pool.query(
-      'DELETE FROM turnos WHERE inicio = $1::TIMESTAMPTZ AND servicio_id = ANY($2::INT[])',
-      [startsAt, [service60Id, service30Id]],
-    );
-    const previous = await reserveTurn({ userId: userIds[0], serviceId: service60Id, startsAt, extra: {} });
+    await clearTurns();
+    const previous = await reserve(userIds[0], service60Id, startsAt);
     await pool.query(
       `UPDATE turnos
        SET hold_expira_en = NOW() - INTERVAL '1 minute'
@@ -144,7 +170,7 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
       [previous.id],
     );
 
-    await reserveTurn({ userId: userIds[1], serviceId: service60Id, startsAt, extra: {} });
+    await reserve(userIds[1], service60Id, startsAt);
     const expired = await pool.query<{ estado: string }>(
       'SELECT estado FROM turnos WHERE id = $1',
       [previous.id],
@@ -153,14 +179,12 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
   });
 
   it('procesa un mismo pago aprobado una sola vez', async () => {
-    await pool.query(
-      'DELETE FROM turnos WHERE servicio_id = ANY($1::INT[]) AND usuario_id = ANY($2::INT[])',
-      [[service60Id, service30Id], userIds],
-    );
-    const turn = await reserveTurn({ userId: userIds[0], serviceId: service60Id, startsAt, extra: {} });
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
     const payment = {
       paymentId: `test-payment-${suffix}`,
       turnId: turn.id,
+      negocioId,
       preferenceId: null,
       amount: Number(turn.monto_sena),
       currency: 'ARS',
@@ -204,25 +228,19 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
   });
 
   it('rechaza la cancelación fuera de plazo y permite cancelar dentro del plazo con avisos idempotentes', async () => {
-    await pool.query(
-      'DELETE FROM turnos WHERE servicio_id = ANY($1::INT[]) AND usuario_id = ANY($2::INT[])',
-      [[service60Id, service30Id], userIds],
-    );
-    const turn = await reserveTurn({ userId: userIds[0], serviceId: service60Id, startsAt, extra: {} });
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
     const paymentId = `test-cancel-payment-${suffix}`;
     await expect(recordApprovedPayment({
       paymentId,
       turnId: turn.id,
+      negocioId,
       preferenceId: null,
       amount: Number(turn.monto_sena),
       currency: 'ARS',
     })).resolves.toEqual({ action: 'confirmed' });
 
-    await pool.query(
-      `INSERT INTO config (clave, valor)
-       VALUES ('horas_cancelacion', '240')
-       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor`,
-    );
+    await setCancellationHours(240);
     await expect(cancelTurn({ turnId: turn.id, userId: userIds[0], isAdmin: false }))
       .resolves.toEqual({ action: 'outside_cancellation_window' });
     const stillConfirmed = await pool.query<{ estado: string }>(
@@ -230,11 +248,7 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
       [turn.id],
     );
     expect(stillConfirmed.rows[0].estado).toBe('confirmado');
-    await pool.query(
-      `INSERT INTO config (clave, valor)
-       VALUES ('horas_cancelacion', '24')
-       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor`,
-    );
+    await setCancellationHours(24);
 
     await expect(cancelTurn({ turnId: turn.id, userId: userIds[0], isAdmin: false }))
       .resolves.toMatchObject({ action: 'cancelled', turnId: turn.id, paymentId });
@@ -256,11 +270,8 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
   });
 
   it('reembolsará un pago tardío y no repetirá el reembolso tras marcarlo completado', async () => {
-    await pool.query(
-      'DELETE FROM turnos WHERE servicio_id = ANY($1::INT[]) AND usuario_id = ANY($2::INT[])',
-      [[service60Id, service30Id], userIds],
-    );
-    const turn = await reserveTurn({ userId: userIds[0], serviceId: service60Id, startsAt, extra: {} });
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
     await pool.query(
       `UPDATE turnos
        SET estado = 'cancelado', hold_expira_en = NULL
@@ -271,6 +282,7 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
     const payment = {
       paymentId,
       turnId: turn.id,
+      negocioId,
       preferenceId: null,
       amount: Number(turn.monto_sena),
       currency: 'ARS',
@@ -279,6 +291,97 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
     await expect(recordApprovedPayment(payment)).resolves.toEqual({ action: 'refund', turnId: turn.id });
     await updateRefundStatus(paymentId, 'refunded');
     await expect(recordApprovedPayment(payment)).resolves.toEqual({ action: 'already_processed' });
+  });
+
+  it('con "cualquier profesional" reparte el mismo horario entre los libres', async () => {
+    await clearTurns();
+    const second = await pool.query<{ id: number }>(
+      `INSERT INTO profesionales (negocio_id, nombre) VALUES ($1, 'Profesional B') RETURNING id`,
+      [negocioId],
+    );
+    const secondId = second.rows[0].id;
+    await pool.query(
+      `INSERT INTO profesional_servicios (negocio_id, profesional_id, servicio_id) VALUES ($1, $2, $3)`,
+      [negocioId, secondId, service60Id],
+    );
+    await pool.query(
+      `INSERT INTO horarios_atencion (negocio_id, profesional_id, dia_semana, inicio, fin, activo)
+       VALUES ($1, $2, EXTRACT(DOW FROM $3::DATE)::SMALLINT, '22:00', '23:59', TRUE)`,
+      [negocioId, secondId, date],
+    );
+
+    try {
+      const first = await reserve(userIds[0], service60Id, startsAt, null);
+      const secondTurn = await reserve(userIds[1], service60Id, startsAt, null);
+      expect(new Set([first.profesional_id, secondTurn.profesional_id])).toEqual(new Set([professionalId, secondId]));
+      await expect(reserve(userIds[0], service60Id, startsAt, null)).rejects.toMatchObject({ code: '23P01' });
+    } finally {
+      await clearTurns();
+      await pool.query('DELETE FROM profesionales WHERE id = $1', [secondId]);
+    }
+  });
+
+  it('un bloqueo por horas saca solo esos horarios de la agenda', async () => {
+    await clearTurns();
+    const blockEnd = new Date(new Date(startsAt).getTime() + 30 * 60 * 1000).toISOString();
+    const block = await pool.query<{ id: number }>(
+      `INSERT INTO bloqueos (negocio_id, tipo, profesional_id, desde, hasta)
+       VALUES ($1, 'descanso', $2, $3, $4) RETURNING id`,
+      [negocioId, professionalId, startsAt, blockEnd],
+    );
+    try {
+      const slots = await pool.query<{ inicio: Date }>(
+        'SELECT inicio FROM slots_disponibles($1, $2::DATE, $3, $4)',
+        [negocioId, date, service30Id, professionalId],
+      );
+      const starts = slots.rows.map((slot) => slot.inicio.toISOString());
+      expect(starts).not.toContain(startsAt);
+      expect(starts).toContain(blockEnd);
+      await expect(reserve(userIds[0], service30Id, startsAt)).rejects.toMatchObject({ code: '22023' });
+    } finally {
+      await pool.query('DELETE FROM bloqueos WHERE id = $1', [block.rows[0].id]);
+    }
+  });
+
+  it('otro local no puede cancelar ni cobrar un turno ajeno', async () => {
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
+    await expect(cancelTurn({ turnId: turn.id, negocioId: otherNegocioId, isAdmin: true }))
+      .resolves.toEqual({ action: 'not_found' });
+    await expect(recordApprovedPayment({
+      paymentId: `test-foreign-payment-${suffix}`,
+      turnId: turn.id,
+      negocioId: otherNegocioId,
+      preferenceId: null,
+      amount: Number(turn.monto_sena),
+      currency: 'ARS',
+    })).resolves.toEqual({ action: 'unknown_turn' });
+    const state = await pool.query<{ estado: string }>('SELECT estado FROM turnos WHERE id = $1', [turn.id]);
+    expect(state.rows[0].estado).toBe('esperandoConfirmacion');
+  });
+
+  it('marca como atendido o ausente solo un turno confirmado que ya empezó', async () => {
+    await clearTurns();
+    const turn = await reserve(userIds[0], service60Id, startsAt);
+    await recordApprovedPayment({
+      paymentId: `test-outcome-payment-${suffix}`,
+      turnId: turn.id,
+      negocioId,
+      preferenceId: null,
+      amount: Number(turn.monto_sena),
+      currency: 'ARS',
+    });
+    await expect(markTurnOutcome(negocioId, turn.id, 'completado')).rejects.toMatchObject({ statusCode: 409 });
+
+    await pool.query(
+      `UPDATE turnos
+       SET inicio = NOW() - INTERVAL '2 hours', fin = NOW() - INTERVAL '1 hour',
+           rango = tstzrange(NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour', '[)')
+       WHERE id = $1`,
+      [turn.id],
+    );
+    await expect(markTurnOutcome(otherNegocioId, turn.id, 'ausente')).rejects.toMatchObject({ statusCode: 409 });
+    await expect(markTurnOutcome(negocioId, turn.id, 'ausente')).resolves.toEqual({ id: turn.id, estado: 'ausente' });
   });
 });
 

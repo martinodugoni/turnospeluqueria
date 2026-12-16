@@ -13,11 +13,18 @@ export interface ReservedTurn {
   saldo_local: string;
   servicio_nombre: string;
   cliente_email: string;
+  negocio_id: number;
+  negocio_nombre: string;
+  profesional_id: number;
+  profesional_nombre: string;
 }
 
 export async function reserveTurn(input: {
   userId: number;
+  negocioId: number;
   serviceId: number;
+  /** null: cualquier profesional libre. */
+  professionalId: number | null;
   startsAt: string;
   extra: { telefono?: string; notas?: string };
 }): Promise<ReservedTurn> {
@@ -27,8 +34,15 @@ export async function reserveTurn(input: {
     const reservation = await client.query<
       Pick<ReservedTurn, 'id' | 'usuario_id' | 'servicio_id' | 'inicio' | 'fin' | 'estado' | 'hold_expira_en'>
     >(
-      'SELECT * FROM reservar_turno($1, $2, $3::TIMESTAMPTZ, $4::JSONB)',
-      [input.userId, input.serviceId, input.startsAt, JSON.stringify(input.extra)],
+      'SELECT * FROM reservar_turno($1, $2, $3, $4, $5::TIMESTAMPTZ, $6::JSONB)',
+      [
+        input.userId,
+        input.negocioId,
+        input.serviceId,
+        input.professionalId,
+        input.startsAt,
+        JSON.stringify(input.extra),
+      ],
     );
     const reservedTurn = reservation.rows[0];
     if (!reservedTurn) {
@@ -47,10 +61,16 @@ export async function reserveTurn(input: {
               turn.monto_sena,
               turn.saldo_local,
               service.nombre AS servicio_nombre,
-              customer.email AS cliente_email
+              customer.email AS cliente_email,
+              turn.negocio_id,
+              negocio.nombre AS negocio_nombre,
+              turn.profesional_id,
+              pro.nombre AS profesional_nombre
        FROM turnos AS turn
        JOIN servicios AS service ON service.id = turn.servicio_id
        JOIN usuarios AS customer ON customer.id = turn.usuario_id
+       JOIN negocios AS negocio ON negocio.id = turn.negocio_id
+       JOIN profesionales AS pro ON pro.id = turn.profesional_id
        WHERE turn.id = $1`,
       [reservedTurn.id],
     );
