@@ -8,6 +8,7 @@ import { createUser, findOrCreateGuest, findUserByEmail, findUserById } from '..
 import { createToken, hashPassword, isUniqueViolation, toPublicUser } from '../auth/auth.service.js';
 import { assertCheckoutConfiguration, createTurnPreference } from '../pagos/preferencias.service.js';
 import { addToWaitlist } from '../espera/espera.repository.js';
+import { assertCanTakeBookings, getPlanStatus } from '../suscripcion/suscripcion.service.js';
 import { reserveTurnSchema } from '../turnos/turnos.schemas.js';
 import { reserveTurn } from '../turnos/turnos.service.js';
 import {
@@ -84,12 +85,16 @@ negociosRouter.post('/', signupLimiter, asyncHandler(async (req, res) => {
 
 negociosRouter.get('/:slug', asyncHandler(async (req, res) => {
   const negocio = await negocioFromParam(req.params.slug);
-  const [servicios, profesionales] = await Promise.all([
+  const [servicios, profesionales, plan] = await Promise.all([
     listPublicServices(negocio.id),
     listPublicProfessionals(negocio.id),
+    getPlanStatus(negocio.id),
   ]);
   const { id: _id, ...publicNegocio } = negocio;
-  res.json({ success: true, data: { negocio: publicNegocio, servicios, profesionales } });
+  res.json({
+    success: true,
+    data: { negocio: { ...publicNegocio, toma_reservas: plan.puedeReservar }, servicios, profesionales },
+  });
 }));
 
 negociosRouter.get('/:slug/agenda/dias', asyncHandler(async (req, res) => {
@@ -110,6 +115,7 @@ negociosRouter.get('/:slug/agenda/horarios', asyncHandler(async (req, res) => {
 
 negociosRouter.post('/:slug/turnos', reservationLimiter, optionalAuth, asyncHandler(async (req, res) => {
   const negocio = await negocioFromParam(req.params.slug);
+  await assertCanTakeBookings(negocio.id);
   assertCheckoutConfiguration();
   const input = reserveTurnSchema.parse(req.body);
 

@@ -41,6 +41,13 @@ const envSchema = z.object({
   WHATSAPP_TEMPLATE_RECORDATORIO: z.string().default(''),
   WHATSAPP_TEMPLATE_LANG: z.string().default('es_AR'),
   WHATSAPP_API_VERSION: z.string().default('v21.0'),
+  // Suscripción mensual de los locales a la plataforma (Mercado Pago, cuenta
+  // de la plataforma). Con precio 0 o sin token no se cobra ni se limita.
+  SUBSCRIPTION_MP_ACCESS_TOKEN: z.string().default(''),
+  SUBSCRIPTION_WEBHOOK_SECRET: z.string().default(''),
+  SUBSCRIPTION_PRICE_ARS: z.coerce.number().min(0).default(0),
+  SUBSCRIPTION_TRIAL_DAYS: z.coerce.number().int().min(0).max(365).default(14),
+  SUBSCRIPTION_NOTIFICATION_URL: z.string().url().or(z.literal('')).default(''),
   TZ: z.string().default('America/Argentina/Cordoba'),
   // Cantidad de proxies delante del backend (por ejemplo 1 detrás de un balanceador).
   TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),

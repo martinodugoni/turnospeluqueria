@@ -397,6 +397,17 @@ function BookingPage() {
     return <ErrorPanel message={errorMessage(negocioQuery.error)} onRetry={() => void negocioQuery.refetch()} />;
   }
   if (!negocio) return <NotFoundPage />;
+  if (negocio.toma_reservas === false) {
+    const phone = negocio.telefono?.replace(/\D/g, '');
+    return (
+      <section className="panel empty-state">
+        <span className="eyebrow">{negocio.nombre}</span>
+        <h1>Por ahora no toma reservas online</h1>
+        <p>Comunicate directamente con el local para pedir tu turno.</p>
+        {phone && <a className="button button-primary" href={`https://wa.me/${phone}`} target="_blank" rel="noreferrer">Escribir por WhatsApp</a>}
+      </section>
+    );
+  }
 
   if (hold) {
     return (

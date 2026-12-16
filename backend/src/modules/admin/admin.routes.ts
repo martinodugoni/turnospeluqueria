@@ -14,6 +14,10 @@ import { cancelAdminTurn } from '../turnos/cancelaciones.service.js';
 import { deleteWaitlistEntry, listWaitlist } from '../espera/espera.repository.js';
 import { rescheduleTurn } from '../turnos/reprogramar.service.js';
 import { rescheduleSchema } from '../turnos/turnos.schemas.js';
+import { getClient, listClients, saveClientNotes } from '../clientes/clientes.repository.js';
+import { buildReport } from '../reportes/reportes.repository.js';
+import { cancelSubscription, getPlanStatus, startSubscription } from '../suscripcion/suscripcion.service.js';
+import { query } from '../../config/db.js';
 import {
   createAdminBlock,
   createAdminProfessional,
@@ -309,6 +313,55 @@ adminRouter.patch('/turnos/:id/estado', asyncHandler(async (req, res) => {
   const { estado } = turnOutcomeSchema.parse(req.body);
   const turno = await markTurnOutcome(adminNegocioId(req), idSchema.parse(req.params.id), estado);
   res.json({ success: true, data: { turno } });
+}));
+
+// ---------- Plan del local ----------
+
+adminRouter.get('/suscripcion', asyncHandler(async (req, res) => {
+  res.json({ success: true, data: { plan: await getPlanStatus(adminNegocioId(req)) } });
+}));
+
+adminRouter.post('/suscripcion/iniciar', asyncHandler(async (req, res) => {
+  const result = await query<{ email: string }>('SELECT email FROM usuarios WHERE id = $1', [req.user!.id]);
+  const email = result.rows[0]?.email;
+  if (!email) throw new HttpError(400, 'Tu cuenta no tiene email');
+  const url = await startSubscription(adminNegocioId(req), email);
+  res.json({ success: true, data: { url } });
+}));
+
+adminRouter.post('/suscripcion/cancelar', asyncHandler(async (req, res) => {
+  await cancelSubscription(adminNegocioId(req));
+  res.json({ success: true, data: { plan: await getPlanStatus(adminNegocioId(req)) } });
+}));
+
+// ---------- Clientes ----------
+
+const notesSchema = z.object({ notas: z.string().max(2000) }).strict();
+
+adminRouter.get('/clientes', asyncHandler(async (req, res) => {
+  const q = z.string().max(80).optional().parse(req.query.q) ?? '';
+  res.json({ success: true, data: { clientes: await listClients(adminNegocioId(req), q) } });
+}));
+
+adminRouter.get('/clientes/:id', asyncHandler(async (req, res) => {
+  const data = await getClient(adminNegocioId(req), idSchema.parse(req.params.id));
+  res.json({ success: true, data });
+}));
+
+adminRouter.put('/clientes/:id/notas', asyncHandler(async (req, res) => {
+  const { notas } = notesSchema.parse(req.body);
+  await saveClientNotes(adminNegocioId(req), idSchema.parse(req.params.id), notas.trim());
+  res.json({ success: true, data: { notas: notas.trim() } });
+}));
+
+// ---------- Reportes ----------
+
+adminRouter.get('/reportes', asyncHandler(async (req, res) => {
+  const { desde, hasta } = z.object({ desde: dateSchema, hasta: dateSchema }).parse(req.query);
+  if (desde > hasta) throw new HttpError(400, 'La fecha de inicio tiene que ser anterior al fin');
+  const days = (Date.parse(hasta) - Date.parse(desde)) / 86_400_000;
+  if (days > 366) throw new HttpError(400, 'Elegí un período de hasta un año');
+  res.json({ success: true, data: { reporte: await buildReport(adminNegocioId(req), desde, hasta) } });
 }));
 
 // ---------- Avisos del panel ----------

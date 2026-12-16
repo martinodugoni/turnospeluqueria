@@ -4,9 +4,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { ReschedulePicker } from './turnos-extra.js';
-import { ApiError, apiRequest, dateInputValue, formatARS, formatDateTime } from './api.js';
+import { EmptyBox, ErrorBox, Loading, SectionTitle, errorMessage } from './admin-ui.js';
+import type { SetFeedback } from './admin-ui.js';
+import { ClientsPanel, PlanBanner, PlanPanel, ReportsPanel } from './admin-negocio.js';
+import { apiRequest, dateInputValue, formatARS, formatDateTime } from './api.js';
 
-type AdminTab = 'agenda' | 'profesionales' | 'servicios' | 'horarios' | 'bloqueos' | 'local' | 'config' | 'espera' | 'notificaciones';
+type AdminTab = 'agenda' | 'clientes' | 'reportes' | 'profesionales' | 'servicios' | 'horarios' | 'bloqueos' | 'local' | 'config' | 'espera' | 'plan' | 'notificaciones';
 type TurnState = 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado' | 'ausente';
 type ServiceDraft = {
   nombre: string;
@@ -51,6 +54,9 @@ type AdminTurn = {
   servicio_id: number;
   origen: string | null;
   reprogramaciones: number;
+  cliente_id: number;
+  cliente_notas: string;
+  cliente_ausencias: number;
 };
 type WaitlistEntry = {
   id: number;
@@ -67,6 +73,8 @@ type Config = Record<'tiempo_espera_retencion' | 'horas_cancelacion' | 'interval
 
 const tabs: Array<{ id: AdminTab; label: string }> = [
   { id: 'agenda', label: 'Agenda' },
+  { id: 'clientes', label: 'Clientes' },
+  { id: 'reportes', label: 'Reportes' },
   { id: 'profesionales', label: 'Profesionales' },
   { id: 'servicios', label: 'Servicios' },
   { id: 'horarios', label: 'Horarios' },
@@ -74,6 +82,7 @@ const tabs: Array<{ id: AdminTab; label: string }> = [
   { id: 'local', label: 'Mi local' },
   { id: 'config', label: 'Reglas' },
   { id: 'espera', label: 'Lista de espera' },
+  { id: 'plan', label: 'Plan' },
   { id: 'notificaciones', label: 'Avisos' },
 ];
 const weekdays = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
@@ -103,7 +112,12 @@ export function AdminPage() {
   useEffect(() => {
     const mp = searchParams.get('mp');
     const welcome = searchParams.get('bienvenida');
-    if (!mp && !welcome && !searchParams.get('tab')) return;
+    const subscription = searchParams.get('suscripcion');
+    if (!mp && !welcome && !subscription && !searchParams.get('tab')) return;
+    if (subscription === 'volvio') {
+      setFeedback({ message: 'Volviste de Mercado Pago. En cuanto se acredite el primer cobro, tu plan queda activo.', error: false });
+      void queryClient.invalidateQueries({ queryKey: ['admin-plan'] });
+    }
     if (mp === 'conectado') setFeedback({ message: 'Listo, tu cuenta de Mercado Pago quedó conectada. Las señas van a ir directo ahí.', error: false });
     else if (mp === 'error') setFeedback({ message: 'No se pudo conectar Mercado Pago. Probá de nuevo.', error: true });
     else if (welcome) setFeedback({ message: '¡Tu local está creado! Cargá servicios y horarios, y conectá Mercado Pago para empezar a recibir reservas.', error: false });
@@ -118,6 +132,8 @@ export function AdminPage() {
   const unreadCount = notificationsQuery.data?.unreadCount ?? 0;
   const content = {
     agenda: <AgendaPanel onFeedback={setFeedback} />,
+    clientes: <ClientsPanel onFeedback={setFeedback} />,
+    reportes: <ReportsPanel onFeedback={setFeedback} />,
     profesionales: <ProfessionalsPanel onFeedback={setFeedback} />,
     servicios: <ServicesPanel onFeedback={setFeedback} />,
     horarios: <SchedulesPanel onFeedback={setFeedback} />,
@@ -125,6 +141,7 @@ export function AdminPage() {
     local: <LocalPanel onFeedback={setFeedback} />,
     config: <ConfigPanel onFeedback={setFeedback} />,
     espera: <WaitlistPanel onFeedback={setFeedback} />,
+    plan: <PlanPanel onFeedback={setFeedback} />,
     notificaciones: <NotificationsPanel onFeedback={setFeedback} />,
   }[tab];
 
@@ -143,6 +160,7 @@ export function AdminPage() {
           setFeedback({ message: 'Datos actualizados.', error: false });
         }}>Actualizar</button>
       </div>
+      <PlanBanner onOpenPlan={() => setTab('plan')} />
       {feedback && <div className={`alert ${feedback.error ? 'alert-error' : 'alert-info'}`} role="status">{feedback.message}</div>}
       <nav className="admin-tabs" aria-label="Secciones administrativas">
         {tabs.map((item) => (
@@ -280,6 +298,8 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
                 <div className="admin-turn-main">
                   <div className="admin-turn-title"><h4>{turn.cliente_nombre}</h4><StatusTag state={turn.estado} /></div>
                   <p>{turn.servicio} · con {turn.profesional} · {turn.cliente_email}{turn.cliente_telefono ? ` · ${turn.cliente_telefono}` : ''}</p>
+                  {turn.cliente_ausencias > 0 && <p className="client-warning">Faltó {turn.cliente_ausencias === 1 ? '1 vez' : `${turn.cliente_ausencias} veces`} antes</p>}
+                  {turn.cliente_notas && <p className="client-note">{turn.cliente_notas}</p>}
                   {turn.datos_extra?.notas != null && <p className="admin-note">Nota: {String(turn.datos_extra.notas)}</p>}
                   {(turn.origen || turn.reprogramaciones > 0) && (
                     <p className="muted small">
@@ -968,11 +988,7 @@ function NotificationsPanel({ onFeedback }: { onFeedback: SetFeedback }) {
   );
 }
 
-type SetFeedback = (value: { message: string; error: boolean } | null) => void;
 
-function SectionTitle({ title, description }: { title: string; description: string }) {
-  return <div className="admin-panel-title"><h2>{title}</h2><p>{description}</p></div>;
-}
 
 function TextInput({
   label,
@@ -1004,22 +1020,9 @@ function StatusTag({ state }: { state: TurnState }) {
   return <span className={`status-tag status-${state}`}>{labels[state]}</span>;
 }
 
-function Loading({ label }: { label: string }) {
-  return <div className="loading-panel"><span className="spinner" />{label}</div>;
-}
 
-function EmptyBox({ message }: { message: string }) {
-  return <div className="inline-empty">{message}</div>;
-}
 
-function ErrorBox({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return <div className="alert alert-error" role="alert"><span>{message}</span><button type="button" onClick={onRetry}>Reintentar</button></div>;
-}
 
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
-  return error instanceof Error ? error.message : 'Ocurrió un error inesperado.';
-}
 
 function mondayOf(input: Date): string {
   const date = new Date(input.getFullYear(), input.getMonth(), input.getDate());

@@ -96,6 +96,10 @@ Administración (sesión de admin, todo queda limitado a su local):
 - `GET /api/admin/turnos?desde&hasta&estado&profesional`, `POST /api/admin/turnos/:id/cancelar`, `POST /api/admin/turnos/:id/reprogramar` (sin plazo ni límite), `PATCH /api/admin/turnos/:id/estado` (`completado` o `ausente`, solo turnos confirmados que ya empezaron).
 - `GET /api/admin/notificaciones` y `PATCH /api/admin/notificaciones/:id/leida`.
 - `GET /api/admin/lista-espera` y `DELETE /api/admin/lista-espera/:id`.
+- `GET /api/admin/clientes?q`, `GET /api/admin/clientes/:id` (ficha con historial) y `PUT /api/admin/clientes/:id/notas`.
+- `GET /api/admin/reportes?desde&hasta` (hasta un año): ingresos, señas, ticket promedio, faltas, clientes nuevos y desgloses por servicio, profesional, canal, día y hora.
+- `GET /api/admin/suscripcion`, `POST /api/admin/suscripcion/iniciar` (devuelve el link de Mercado Pago) y `POST /api/admin/suscripcion/cancelar`.
+- `POST /api/webhooks/suscripciones`: avisos de Mercado Pago sobre el abono de los locales.
 
 El job de expiración se ejecuta cada minuto y el worker del outbox cada 30 segundos al iniciar el backend. La confirmación de pago encola en la misma transacción el email para el cliente, el email al administrador y el aviso visible para el administrador; el webhook nunca envía correos directamente. Las cancelaciones también encolan sus avisos en la transacción. Si el reembolso de una cancelación falla, el turno queda cancelado, el pago registra `refund_error` y una nueva solicitud de cancelación reintenta el reembolso con la misma clave idempotente de Mercado Pago. Los emails se envían con Resend, con reintentos automáticos hasta cinco intentos. Configura `RESEND_API_KEY` y `EMAIL_FROM` para habilitarlos. Otros jobs: recordatorios cada 5 minutos (según `horas_recordatorio` de cada local) y lista de espera cada 2 minutos (avisa por email a todos los anotados para ese día cuando aparece un horario libre).
 
@@ -107,6 +111,16 @@ Los recordatorios salen por WhatsApp Cloud API (Meta) a los clientes que dejaron
 2. Creá y hacé aprobar una plantilla de categoría "Utilidad" en español con cinco variables, por ejemplo: `Hola {{1}}, te esperamos en {{2}} para {{3}} el {{4}}. Si no podés venir, avisanos acá: {{5}}`. Poné su nombre en `WHATSAPP_TEMPLATE_RECORDATORIO` y su idioma en `WHATSAPP_TEMPLATE_LANG` (por defecto `es_AR`).
 
 Los celulares argentinos de 10 dígitos se pasan solos al formato `549...`.
+
+## Abono de los locales
+
+Cada local nuevo arranca con una prueba gratis (`SUBSCRIPTION_TRIAL_DAYS`, 14 días por defecto; los locales que ya existían reciben 30). Después paga un abono mensual con débito automático de Mercado Pago, que se cobra en la cuenta de la plataforma.
+
+1. Poné el precio en pesos en `SUBSCRIPTION_PRICE_ARS` y el access token de la cuenta de la plataforma en `SUBSCRIPTION_MP_ACCESS_TOKEN`.
+2. Cargá en `SUBSCRIPTION_NOTIFICATION_URL` la URL pública del backend seguida de `/api/webhooks/suscripciones`, y su secreto de firma en `SUBSCRIPTION_WEBHOOK_SECRET` (si falta, se usa `MP_WEBHOOK_SECRET`).
+3. El local entra a **Plan** en el panel y toca **Activar plan**. Cada cobro aprobado suma un mes de reservas, más 3 días de gracia por si el cobro se demora.
+
+Si `SUBSCRIPTION_PRICE_ARS` es 0 o falta el token, el abono queda apagado y todos los locales reciben reservas sin límite. Con el abono encendido, un local con la prueba y el período pagado vencidos deja de tomar reservas online: su página lo explica y ofrece escribirle por WhatsApp. Los turnos ya tomados no se tocan.
 
 ## Mercado Pago
 
@@ -155,7 +169,9 @@ Las cookies son `httpOnly`; para solicitudes del navegador que las usan, el clie
 - `/turno/gestionar?token=...`: el link de los emails para ver, cancelar o cambiar el horario sin cuenta.
 - `/mis-turnos`: turnos del cliente en todos los locales, con cancelación y cambio de horario.
 - `/recuperar` y `/restablecer`: recuperación de contraseña.
-- `/admin`: panel del local con agenda (filtro por profesional y botones Atendido / No vino), profesionales, servicios, horarios por profesional, bloqueos por rango de horas, Mi local (datos, links por canal, QR para imprimir y Mercado Pago), reglas, lista de espera y avisos. Desde la agenda se puede mover un turno a otro horario.
+- `/admin`: panel del local con agenda (filtro por profesional y botones Atendido / No vino), profesionales, servicios, horarios por profesional, bloqueos por rango de horas, Mi local (datos, links por canal, QR para imprimir y Mercado Pago), reglas, lista de espera, plan y avisos. Desde la agenda se puede mover un turno a otro horario, y cada turno muestra las notas del cliente y si faltó antes.
+- `/admin` → **Clientes**: buscador, ficha con visitas, faltas, cancelaciones, lo gastado, historial y notas privadas.
+- `/admin` → **Reportes**: números del período elegido, barras por servicio, profesional, canal, día y hora, y descarga de los turnos en CSV.
 
 El seed de desarrollo crea el local `peluqueria-demo` (abrí `http://localhost:5173/peluqueria-demo`) con Ana y Bruno como profesionales.
 
@@ -166,4 +182,4 @@ El scheduler y el worker se inician automáticamente junto al backend: expiraci�
 - Base original: reservas con seña, webhook firmado, reembolsos, cancelaciones, avisos por email y panel admin.
 - Fase 1 (rama `fase-1-multi-local`): varios locales con link propio, varios profesionales con horarios propios, Mercado Pago por local, bloqueos por rango de horas, recuperación de contraseña, marcar ausentes y corrección de fallas.
 - Fase 2 (rama `fase-2-reservas`): reservar sin cuenta, link para gestionar el turno, cambio de horario (cliente y local), recordatorios por email y WhatsApp, lista de espera, links por canal y QR.
-- Próximo: suscripción para los locales, ficha de clientes y reportes.
+- Fase 3 (rama `fase-3-negocio`): abono mensual de los locales con prueba gratis, ficha de clientes con notas y reportes.

@@ -90,6 +90,9 @@ export interface AdminTurn {
   servicio_id: number;
   origen: string | null;
   reprogramaciones: number;
+  cliente_id: number;
+  cliente_notas: string;
+  cliente_ausencias: number;
 }
 
 export interface AdminNegocio {
@@ -474,8 +477,12 @@ export async function listAdminTurns(negocioId: number, filters: {
     `SELECT t.id, t.inicio, t.fin, t.estado, t.precio_total, t.monto_sena, t.saldo_local, t.datos_extra,
             u.nombre AS cliente_nombre, u.email AS cliente_email, u.telefono AS cliente_telefono,
             s.nombre AS servicio, t.profesional_id, p.nombre AS profesional,
-            payment.estado AS pago_estado, t.servicio_id, t.origen, t.reprogramaciones
+            payment.estado AS pago_estado, t.servicio_id, t.origen, t.reprogramaciones,
+            t.usuario_id AS cliente_id, COALESCE(cn.notas, '') AS cliente_notas,
+            (SELECT COUNT(*)::INT FROM turnos ta
+             WHERE ta.negocio_id = t.negocio_id AND ta.usuario_id = t.usuario_id AND ta.estado = 'ausente') AS cliente_ausencias
      FROM turnos t
+     LEFT JOIN cliente_notas cn ON cn.negocio_id = t.negocio_id AND cn.usuario_id = t.usuario_id
      JOIN negocios n ON n.id = t.negocio_id
      JOIN usuarios u ON u.id = t.usuario_id
      JOIN servicios s ON s.id = t.servicio_id

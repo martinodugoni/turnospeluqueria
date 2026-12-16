@@ -10,6 +10,10 @@ import { findOrCreateGuest } from '../auth/auth.repository.js';
 import { enqueueDueReminders } from '../../jobs/recordatorios.js';
 import { notifyWaitlist } from '../../jobs/lista-espera.js';
 import { addToWaitlist } from '../espera/espera.repository.js';
+import { env } from '../../config/env.js';
+import { applySubscriptionPayment, assertCanTakeBookings, getPlanStatus } from '../suscripcion/suscripcion.service.js';
+import { getClient, listClients, saveClientNotes } from '../clientes/clientes.repository.js';
+import { buildReport } from '../reportes/reportes.repository.js';
 
 const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 
@@ -509,6 +513,79 @@ describe.skipIf(!enabled)('reservas PostgreSQL (requiere una base de pruebas ded
       [negocioId],
     );
     expect(email.rows[0].count).toBe('1');
+  });
+
+  it('corta las reservas con la prueba vencida solo si el cobro está activo, y un pago aprobado suma un mes una vez', async () => {
+    const original = { price: env.SUBSCRIPTION_PRICE_ARS, token: env.SUBSCRIPTION_MP_ACCESS_TOKEN };
+    const preapprovalId = `test-preapproval-${suffix}`;
+    await pool.query(
+      `UPDATE negocios SET prueba_hasta = NOW() - INTERVAL '1 day', pagado_hasta = NULL, suscripcion_mp_id = $2
+       WHERE id = $1`,
+      [negocioId, preapprovalId],
+    );
+    try {
+      await expect(assertCanTakeBookings(negocioId)).resolves.toBeUndefined();
+
+      env.SUBSCRIPTION_PRICE_ARS = 15000;
+      env.SUBSCRIPTION_MP_ACCESS_TOKEN = 'test-token';
+      await expect(assertCanTakeBookings(negocioId)).rejects.toMatchObject({ statusCode: 403 });
+
+      const payment = { paymentId: `test-sub-payment-${suffix}`, preapprovalId, amount: 15000 };
+      await expect(applySubscriptionPayment({ ...payment, status: 'pending' })).resolves.toBe('ignored');
+      await expect(assertCanTakeBookings(negocioId)).rejects.toMatchObject({ statusCode: 403 });
+      await expect(applySubscriptionPayment({ ...payment, status: 'approved' })).resolves.toBe('extended');
+      await expect(applySubscriptionPayment({ ...payment, status: 'approved' })).resolves.toBe('duplicate');
+
+      const plan = await getPlanStatus(negocioId);
+      expect(plan.estado).toBe('activa');
+      expect(plan.puedeReservar).toBe(true);
+      expect(plan.diasRestantes).toBeGreaterThanOrEqual(31);
+      expect(plan.diasRestantes).toBeLessThanOrEqual(35);
+      await expect(applySubscriptionPayment({ ...payment, paymentId: 'otro', preapprovalId: 'desconocido', status: 'approved' }))
+        .resolves.toBe('ignored');
+    } finally {
+      env.SUBSCRIPTION_PRICE_ARS = original.price;
+      env.SUBSCRIPTION_MP_ACCESS_TOKEN = original.token;
+    }
+  });
+
+  it('arma la ficha de clientes y los reportes solo con los turnos del local', async () => {
+    await clearTurns();
+    const done = await reserve(userIds[0], service60Id, startsAt);
+    await confirm(done, 'ficha-1');
+    await pool.query(
+      `UPDATE turnos
+       SET inicio = NOW() - INTERVAL '2 hours', fin = NOW() - INTERVAL '1 hour',
+           rango = tstzrange(NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour', '[)'), origen = 'instagram'
+       WHERE id = $1`,
+      [done.id],
+    );
+    await markTurnOutcome(negocioId, done.id, 'completado');
+    const upcoming = await reserve(userIds[1], service30Id, startsAt);
+    await confirm(upcoming, 'ficha-2');
+
+    const clients = await listClients(negocioId, '');
+    expect(clients.map((client) => client.id).sort()).toEqual([userIds[0], userIds[1]].sort());
+    expect(await listClients(negocioId, 'reserva 2')).toHaveLength(1);
+    expect(await listClients(negocioId, '%')).toHaveLength(0);
+    expect(await listClients(otherNegocioId, '')).toHaveLength(0);
+
+    await saveClientNotes(negocioId, userIds[0], 'Prefiere tijera, nada de máquina');
+    await expect(saveClientNotes(otherNegocioId, userIds[0], 'x')).rejects.toMatchObject({ statusCode: 404 });
+    const detail = await getClient(negocioId, userIds[0]);
+    expect(detail.cliente).toMatchObject({ visitas: 1, gastado: '2000.00', notas: 'Prefiere tijera, nada de máquina' });
+    expect(detail.turnos).toHaveLength(1);
+    await expect(getClient(otherNegocioId, userIds[0])).rejects.toMatchObject({ statusCode: 404 });
+
+    const today = new Date();
+    const from = new Date(today.getTime() - 7 * 86_400_000).toISOString().slice(0, 10);
+    const report = await buildReport(negocioId, from, date);
+    expect(report.resumen).toMatchObject({
+      turnos: 2, completados: 1, pendientes: 1, ingresos: '2000.00', senas: '750.00', clientes: 2, clientes_nuevos: 2,
+    });
+    expect(report.porOrigen.find((row) => row.nombre === 'instagram')).toMatchObject({ turnos: 1, ingresos: '2000.00' });
+    const empty = await buildReport(otherNegocioId, from, date);
+    expect(empty.resumen.turnos).toBe(0);
   });
 });
 

@@ -1,3 +1,4 @@
+import { env } from '../../config/env.js';
 import { pool, query } from '../../config/db.js';
 import { HttpError } from '../../middlewares/http-error.js';
 
@@ -159,10 +160,10 @@ export async function createNegocioWithAdmin(input: {
   try {
     await client.query('BEGIN');
     const negocio = await client.query<{ id: number }>(
-      `INSERT INTO negocios (slug, nombre, telefono, direccion)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO negocios (slug, nombre, telefono, direccion, prueba_hasta)
+       VALUES ($1, $2, $3, $4, NOW() + make_interval(days => $5))
        RETURNING id`,
-      [input.negocio.slug, input.negocio.nombre, input.negocio.telefono ?? null, input.negocio.direccion ?? null],
+      [input.negocio.slug, input.negocio.nombre, input.negocio.telefono ?? null, input.negocio.direccion ?? null, env.SUBSCRIPTION_TRIAL_DAYS],
     );
     const negocioId = negocio.rows[0].id;
 

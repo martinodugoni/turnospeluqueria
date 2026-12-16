@@ -17,6 +17,7 @@ export interface NegocioInfo {
   zona_horaria: string;
   horas_cancelacion: number;
   acepta_pagos: boolean;
+  toma_reservas?: boolean;
 }
 
 export interface PublicService extends Service {
