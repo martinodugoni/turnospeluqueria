@@ -69,6 +69,13 @@ export interface CustomerTurn {
   horas_cancelacion: number;
   fecha_limite_cancelacion: string;
   puede_cancelar: boolean;
+  servicio_id: number;
+  profesional_id: number;
+  negocio_telefono: string | null;
+  reprogramaciones: number;
+  max_reprogramaciones: number;
+  puede_reprogramar: boolean;
+  token_gestion: string;
 }
 
 export class ApiError extends Error {

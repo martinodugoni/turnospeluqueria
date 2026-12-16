@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import type { InputHTMLAttributes } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
+import QRCode from 'qrcode';
+import { ReschedulePicker } from './turnos-extra.js';
 import { ApiError, apiRequest, dateInputValue, formatARS, formatDateTime } from './api.js';
 
-type AdminTab = 'agenda' | 'profesionales' | 'servicios' | 'horarios' | 'bloqueos' | 'local' | 'config' | 'notificaciones';
+type AdminTab = 'agenda' | 'profesionales' | 'servicios' | 'horarios' | 'bloqueos' | 'local' | 'config' | 'espera' | 'notificaciones';
 type TurnState = 'esperandoConfirmacion' | 'confirmado' | 'expirado' | 'cancelado' | 'completado' | 'ausente';
 type ServiceDraft = {
   nombre: string;
@@ -46,9 +48,22 @@ type AdminTurn = {
   profesional_id: number;
   profesional: string;
   pago_estado: string | null;
+  servicio_id: number;
+  origen: string | null;
+  reprogramaciones: number;
+};
+type WaitlistEntry = {
+  id: number;
+  servicio: string;
+  profesional: string | null;
+  fecha: string;
+  nombre: string;
+  email: string;
+  telefono: string | null;
+  avisado_en: string | null;
 };
 type Notification = { id: number; asunto: string; cuerpo: string; created_at: string; leida_en: string | null };
-type Config = Record<'tiempo_espera_retencion' | 'horas_cancelacion' | 'intervalo_grilla' | 'dias_max_anticipacion', string>;
+type Config = Record<'tiempo_espera_retencion' | 'horas_cancelacion' | 'intervalo_grilla' | 'dias_max_anticipacion' | 'horas_recordatorio' | 'max_reprogramaciones', string>;
 
 const tabs: Array<{ id: AdminTab; label: string }> = [
   { id: 'agenda', label: 'Agenda' },
@@ -58,6 +73,7 @@ const tabs: Array<{ id: AdminTab; label: string }> = [
   { id: 'bloqueos', label: 'Bloqueos' },
   { id: 'local', label: 'Mi local' },
   { id: 'config', label: 'Reglas' },
+  { id: 'espera', label: 'Lista de espera' },
   { id: 'notificaciones', label: 'Avisos' },
 ];
 const weekdays = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
@@ -108,6 +124,7 @@ export function AdminPage() {
     bloqueos: <BlocksPanel onFeedback={setFeedback} />,
     local: <LocalPanel onFeedback={setFeedback} />,
     config: <ConfigPanel onFeedback={setFeedback} />,
+    espera: <WaitlistPanel onFeedback={setFeedback} />,
     notificaciones: <NotificationsPanel onFeedback={setFeedback} />,
   }[tab];
 
@@ -189,6 +206,24 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
     onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-turns'] }),
   });
+  const [moving, setMoving] = useState<number | null>(null);
+  const ownNegocio = useQuery({
+    queryKey: ['admin-negocio'],
+    queryFn: () => apiRequest<{ negocio: Negocio; mercadoPago: MercadoPagoStatus }>('/admin/negocio'),
+  }).data?.negocio;
+  const slug = ownNegocio?.slug;
+  const moveMutation = useMutation({
+    mutationFn: (input: { id: number; inicio: string; profesionalId: number | null }) => apiRequest(`/admin/turnos/${input.id}/reprogramar`, {
+      method: 'POST',
+      body: JSON.stringify({ inicio: input.inicio, profesionalId: input.profesionalId }),
+    }),
+    onSuccess: () => {
+      setMoving(null);
+      onFeedback({ message: 'Turno movido. Le avisamos al cliente por email.', error: false });
+    },
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-turns'] }),
+  });
   const turns = turnsQuery.data?.turnos ?? EMPTY_ADMIN_TURNS;
   const groupedTurns = useMemo(() => {
     const groups = new Map<string, AdminTurn[]>();
@@ -246,6 +281,25 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
                   <div className="admin-turn-title"><h4>{turn.cliente_nombre}</h4><StatusTag state={turn.estado} /></div>
                   <p>{turn.servicio} · con {turn.profesional} · {turn.cliente_email}{turn.cliente_telefono ? ` · ${turn.cliente_telefono}` : ''}</p>
                   {turn.datos_extra?.notas != null && <p className="admin-note">Nota: {String(turn.datos_extra.notas)}</p>}
+                  {(turn.origen || turn.reprogramaciones > 0) && (
+                    <p className="muted small">
+                      {turn.origen ? `Llegó por ${originLabel(turn.origen)}` : ''}
+                      {turn.origen && turn.reprogramaciones > 0 ? ' · ' : ''}
+                      {turn.reprogramaciones > 0 ? `Cambió de horario ${turn.reprogramaciones} ${turn.reprogramaciones === 1 ? 'vez' : 'veces'}` : ''}
+                    </p>
+                  )}
+                  {moving === turn.id && slug && (
+                    <ReschedulePicker
+                      slug={slug}
+                      serviceId={turn.servicio_id}
+                      professionalId={turn.profesional_id}
+                      currentStart={turn.inicio}
+                      timeZone={ownNegocio?.zona_horaria ?? 'America/Argentina/Cordoba'}
+                      busy={moveMutation.isPending}
+                      onConfirm={(slot) => moveMutation.mutate({ id: turn.id, ...slot })}
+                      onCancel={() => setMoving(null)}
+                    />
+                  )}
                   <div className="admin-turn-meta">
                     <span>Total <strong>{formatARS(turn.precio_total)}</strong></span>
                     <span>Seña <strong>{formatARS(turn.monto_sena)}</strong></span>
@@ -257,6 +311,9 @@ function AgendaPanel({ onFeedback }: { onFeedback: SetFeedback }) {
                     <button className="button button-secondary" type="button" disabled={outcomeMutation.isPending} onClick={() => outcomeMutation.mutate({ id: turn.id, estado: 'completado' })}>Atendido</button>
                     <button className="button button-secondary" type="button" disabled={outcomeMutation.isPending} onClick={() => outcomeMutation.mutate({ id: turn.id, estado: 'ausente' })}>No vino</button>
                   </div>
+                )}
+                {turn.estado === 'confirmado' && new Date(turn.inicio).getTime() > Date.now() && moving !== turn.id && (
+                  <button className="button button-secondary admin-cancel" type="button" onClick={() => setMoving(turn.id)}>Mover</button>
                 )}
                 {['confirmado', 'esperandoConfirmacion'].includes(turn.estado) && new Date(turn.inicio).getTime() > Date.now() && (
                   <button
@@ -798,6 +855,7 @@ function LocalPanel({ onFeedback }: { onFeedback: SetFeedback }) {
             );
           }}>Copiar</button>
         </div>
+        <ChannelsBox slug={negocio.slug} nombre={negocio.nombre} onFeedback={onFeedback} />
         <SectionTitle title="Mercado Pago" description="Las señas se cobran en la cuenta de Mercado Pago del local." />
         <div className="panel mp-box">
           {mp.conectado ? (
@@ -859,6 +917,8 @@ function ConfigPanel({ onFeedback }: { onFeedback: SetFeedback }) {
     { key: 'horas_cancelacion', label: 'Anticipación mínima para cancelar (horas)', help: 'El cliente puede cancelar antes de este límite.', min: 0, max: 720 },
     { key: 'intervalo_grilla', label: 'Intervalo de horarios (minutos)', help: 'Separación entre los inicios posibles de los turnos.', min: 5, max: 240 },
     { key: 'dias_max_anticipacion', label: 'Anticipación máxima (días)', help: 'Hasta cuántos días en el futuro se puede reservar.', min: 1, max: 365 },
+    { key: 'horas_recordatorio', label: 'Recordatorio (horas antes)', help: 'Cuándo le llega al cliente el recordatorio por email y WhatsApp. 0 para no mandarlo.', min: 0, max: 168 },
+    { key: 'max_reprogramaciones', label: 'Cambios de horario por turno', help: 'Cuántas veces el cliente puede cambiar el horario solo, dentro del plazo de cancelación. 0 para no permitirlo.', min: 0, max: 10 },
   ];
   return (
     <section className="admin-section">
@@ -996,8 +1056,111 @@ function humanize(value: string): string {
   return value.replaceAll('_', ' ');
 }
 
-function publicLink(slug: string): string {
-  return `${window.location.origin}/${slug}`;
+function publicLink(slug: string, origin?: string): string {
+  return `${window.location.origin}/${slug}${origin ? `?origen=${origin}` : ''}`;
+}
+
+function originLabel(origin: string): string {
+  return ({ instagram: 'Instagram', google: 'Google', qr: 'el QR del local', whatsapp: 'WhatsApp', facebook: 'Facebook', 'lista-espera': 'la lista de espera' } as Record<string, string>)[origin] ?? origin;
+}
+
+/** Links por canal (para saber de dónde llegan las reservas) y QR para imprimir. */
+function ChannelsBox({ slug, nombre, onFeedback }: { slug: string; nombre: string; onFeedback: SetFeedback }) {
+  const [qr, setQr] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(publicLink(slug, 'qr'), { width: 512, margin: 2, errorCorrectionLevel: 'M' })
+      .then((url) => { if (active) setQr(url); })
+      .catch(() => { if (active) setQr(null); });
+    return () => { active = false; };
+  }, [slug]);
+  const copy = (text: string) => void navigator.clipboard?.writeText(text).then(
+    () => onFeedback({ message: 'Link copiado.', error: false }),
+    () => onFeedback({ message: 'No se pudo copiar. Copialo a mano.', error: true }),
+  );
+  const channels = [
+    {
+      id: 'instagram',
+      title: 'Instagram',
+      steps: 'En tu perfil tocá Editar perfil → Botones de acción → Reservar, elegí "Agregar link" y pegá este link. También sirve en la bio.',
+    },
+    {
+      id: 'google',
+      title: 'Google (Perfil de Empresa)',
+      steps: 'En tu Perfil de Empresa de Google entrá a Editar perfil → Reservas (o Links de citas) y pegá este link. Aparece como botón "Reservar" en Google Maps.',
+    },
+    {
+      id: 'whatsapp',
+      title: 'WhatsApp',
+      steps: 'Ponelo en la respuesta automática o en el catálogo de WhatsApp Business.',
+    },
+  ];
+  return (
+    <>
+      <SectionTitle title="Instagram, Google y QR" description="Cada canal tiene su link, así en la agenda ves de dónde llega cada reserva." />
+      <div className="panel channel-box">
+        {channels.map((channel) => (
+          <div className="channel-row" key={channel.id}>
+            <div>
+              <strong>{channel.title}</strong>
+              <p className="muted small">{channel.steps}</p>
+              <code>{publicLink(slug, channel.id)}</code>
+            </div>
+            <button className="button button-secondary" type="button" onClick={() => copy(publicLink(slug, channel.id))}>Copiar</button>
+          </div>
+        ))}
+        <div className="channel-row">
+          <div>
+            <strong>QR para el local</strong>
+            <p className="muted small">Imprimilo para la caja, el espejo o la vidriera. Al escanearlo se abre tu página de reservas.</p>
+          </div>
+          {qr && (
+            <div className="qr-box">
+              <img src={qr} alt={`QR para reservar en ${nombre}`} width={128} height={128} />
+              <a className="button button-secondary" href={qr} download={`qr-reservas-${slug}.png`}>Descargar</a>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function WaitlistPanel({ onFeedback }: { onFeedback: SetFeedback }) {
+  const queryClient = useQueryClient();
+  const waitlistQuery = useQuery({
+    queryKey: ['admin-waitlist'],
+    queryFn: () => apiRequest<{ espera: WaitlistEntry[] }>('/admin/lista-espera'),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => apiRequest(`/admin/lista-espera/${id}`, { method: 'DELETE' }),
+    onSuccess: () => onFeedback({ message: 'Pedido quitado de la lista.', error: false }),
+    onError: (error) => onFeedback({ message: errorMessage(error), error: true }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['admin-waitlist'] }),
+  });
+  const entries = waitlistQuery.data?.espera ?? [];
+  return (
+    <section className="admin-section">
+      <div className="admin-section-heading">
+        <SectionTitle title="Lista de espera" description="Clientes que quieren un turno en un día sin lugar. Cuando se libera un horario, les llega un email automático para reservarlo." />
+      </div>
+      {waitlistQuery.isPending && <Loading label="Cargando la lista..." />}
+      {waitlistQuery.isError && <ErrorBox message={errorMessage(waitlistQuery.error)} onRetry={() => void waitlistQuery.refetch()} />}
+      {!waitlistQuery.isPending && !waitlistQuery.isError && entries.length === 0 && <EmptyBox message="Nadie está esperando lugar por ahora." />}
+      <div className="admin-turn-list">
+        {entries.map((entry) => (
+          <article className="admin-turn-card" key={entry.id}>
+            <div className="admin-turn-time">{formatShortDate(entry.fecha)}</div>
+            <div className="admin-turn-main">
+              <div className="admin-turn-title"><h4>{entry.nombre}</h4>{entry.avisado_en ? <span className="status-badge status-confirmado">Avisado</span> : <span className="status-badge status-esperandoConfirmacion">Esperando</span>}</div>
+              <p>{entry.servicio}{entry.profesional ? ` · con ${entry.profesional}` : ''} · {entry.email}{entry.telefono ? ` · ${entry.telefono}` : ''}</p>
+            </div>
+            <button className="button button-secondary admin-cancel" type="button" disabled={deleteMutation.isPending} onClick={() => deleteMutation.mutate(entry.id)}>Quitar</button>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 function timeValue(date: Date): string {

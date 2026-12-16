@@ -13,6 +13,14 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AdminPage } from './AdminPage.js';
 import {
+  LAST_MANAGE_TOKEN_KEY,
+  ManageRules,
+  ManageTurnPage,
+  readBookingOrigin,
+  ReschedulePicker,
+  WaitlistBox,
+} from './turnos-extra.js';
+import {
   ApiError,
   apiRequest,
   dateInputValue,
@@ -78,6 +86,7 @@ export function App() {
             <Route path="/recuperar" element={<RecoverPasswordPage />} />
             <Route path="/restablecer" element={<ResetPasswordPage />} />
             <Route path="/mis-turnos" element={<RoleRoute role="cliente"><MyTurnsPage /></RoleRoute>} />
+            <Route path="/turno/gestionar" element={<ManageTurnPage />} />
             <Route path="/turno/ok" element={<PaymentResultPage kind="ok" />} />
             <Route path="/turno/error" element={<PaymentResultPage kind="error" />} />
             <Route path="/turno/pendiente" element={<PaymentResultPage kind="pendiente" />} />
@@ -257,6 +266,10 @@ function BookingPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [hold, setHold] = useState<{ turnId: number; expiresAt: string; initPoint: string; professional: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [guest, setGuest] = useState({ nombre: '', email: '' });
+  const [whatsapp, setWhatsapp] = useState(true);
+  const [deepLinkApplied, setDeepLinkApplied] = useState(false);
+  const origin = useMemo(() => readBookingOrigin(slug, location.search), [slug, location.search]);
   const monthText = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
   const base = `/negocios/${encodeURIComponent(slug)}`;
   const professionalParam = professionalId ? `&profesional=${professionalId}` : '';
@@ -289,16 +302,20 @@ function BookingPage() {
     mutationFn: () => apiRequest<{
       turno: { id: number; holdExpiraEn: string; profesional: string };
       initPoint: string;
+      tokenGestion?: string;
     }>(`${base}/turnos`, {
       method: 'POST',
       body: JSON.stringify({
         servicioId: serviceId,
         profesionalId: professionalId,
         inicio: selectedSlot?.inicio,
-        datosExtra: { telefono: phone || undefined, notas: notes || undefined },
+        datosExtra: { telefono: phone || undefined, notas: notes || undefined, whatsapp: Boolean(phone) && whatsapp },
+        cliente: user ? undefined : { nombre: guest.nombre, email: guest.email, telefono: phone || undefined },
+        origen: origin ?? undefined,
       }),
     }),
-    onSuccess: ({ turno, initPoint }) => {
+    onSuccess: ({ turno, initPoint, tokenGestion }) => {
+      if (tokenGestion) sessionStorage.setItem(LAST_MANAGE_TOKEN_KEY, tokenGestion);
       setHold({ turnId: turno.id, expiresAt: turno.holdExpiraEn, initPoint, professional: turno.profesional });
       setFormError(null);
     },
@@ -329,6 +346,25 @@ function BookingPage() {
   useEffect(() => {
     if (negocio) document.title = `${negocio.nombre} · Reservá tu turno`;
   }, [negocio]);
+
+  // Links con el servicio, el día y el profesional ya elegidos (por ejemplo,
+  // el aviso de la lista de espera).
+  useEffect(() => {
+    const data = negocioQuery.data;
+    if (deepLinkApplied || !data) return;
+    setDeepLinkApplied(true);
+    const params = new URLSearchParams(location.search);
+    const wantedService = Number(params.get('servicio'));
+    if (!data.servicios.some((service) => service.id === wantedService)) return;
+    setServiceId(wantedService);
+    const wantedPro = Number(params.get('profesional'));
+    if (data.profesionales.some((pro) => pro.id === wantedPro && pro.servicios.includes(wantedService))) setProfessionalId(wantedPro);
+    const wantedDate = params.get('fecha') ?? '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(wantedDate) && wantedDate >= dateInputValue(new Date())) {
+      setSelectedDate(wantedDate);
+      setMonth(new Date(Number(wantedDate.slice(0, 4)), Number(wantedDate.slice(5, 7)) - 1, 1));
+    }
+  }, [deepLinkApplied, negocioQuery.data, location.search]);
 
   function resetSchedule() {
     setSelectedDate('');
@@ -494,6 +530,13 @@ function BookingPage() {
                 {!daysQuery.isPending && !daysQuery.isError && availableDays.length === 0 && (
                   <EmptyPanel message="No hay lugar este mes. Probá con el mes siguiente u otro profesional." />
                 )}
+                <WaitlistBox
+                  base={base}
+                  serviceId={serviceId}
+                  professionalId={professionalId}
+                  defaultDate={selectedDate}
+                  user={user}
+                />
                 {selectedDate && (
                   <div className="slot-section">
                     <h3>Horarios para el {formatLongDate(selectedDate)}</h3>
@@ -519,44 +562,58 @@ function BookingPage() {
           <StepCard number="04" title="Datos y pago" hint="Revisá los importes antes de seguir">
             {!selectedSlot || !selectedService
               ? <EmptyPanel message="Elegí un día y un horario para seguir." />
-              : !user
-                ? (
-                  <div className="login-gate">
-                    <p>Para guardar el turno a tu nombre, ingresá o creá tu cuenta. Es un minuto.</p>
-                    <div className="result-actions">
-                      <Link className="button button-primary" to="/login" state={{ from: location.pathname }}>Ingresar</Link>
-                      <Link className="button button-secondary" to="/registro" state={{ from: location.pathname }}>Crear cuenta</Link>
+              : user && user.rol !== 'cliente'
+                ? <EmptyPanel message="Estás con una cuenta de administración. Para reservar, cerrá sesión o usá una cuenta de cliente." />
+                : (
+                  <form className="details-form" onSubmit={(event) => {
+                    event.preventDefault();
+                    setFormError(null);
+                    bookingMutation.mutate();
+                  }}>
+                    {!user && (
+                      <>
+                        <p className="muted small">
+                          No hace falta crear cuenta. ¿Ya tenés una?{' '}
+                          <Link to="/login" state={{ from: `${location.pathname}${location.search}` }}>Ingresá</Link>
+                        </p>
+                        <label className="field">
+                          <span>Nombre y apellido</span>
+                          <input required minLength={2} maxLength={120} autoComplete="name" value={guest.nombre}
+                            onChange={(event) => setGuest({ ...guest, nombre: event.target.value })} />
+                        </label>
+                        <label className="field">
+                          <span>Email <small>(te mandamos la confirmación)</small></span>
+                          <input required type="email" maxLength={160} autoComplete="email" value={guest.email}
+                            onChange={(event) => setGuest({ ...guest, email: event.target.value })} />
+                        </label>
+                      </>
+                    )}
+                    <label className="field">
+                      <span>Celular {user ? <small>(opcional)</small> : <small>(para el recordatorio)</small>}</span>
+                      <input type="tel" maxLength={40} autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="351 123 4567" />
+                    </label>
+                    {phone.trim() && (
+                      <label className="check-field">
+                        <input type="checkbox" checked={whatsapp} onChange={(event) => setWhatsapp(event.target.checked)} />
+                        <span>Quiero el recordatorio por WhatsApp</span>
+                      </label>
+                    )}
+                    <label className="field">
+                      <span>Notas <small>(opcional)</small></span>
+                      <textarea maxLength={1000} rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="¿Algo que tengan que saber antes de tu turno?" />
+                    </label>
+                    <div className="price-breakdown">
+                      <span>Precio del servicio <strong>{formatARS(selectedService.precio)}</strong></span>
+                      <span>Seña ahora <strong>{formatARS(selectedService.monto_sena)}</strong></span>
+                      <span>Saldo en el local <strong>{formatARS(Number(selectedService.precio) - Number(selectedService.monto_sena))}</strong></span>
                     </div>
-                  </div>
-                )
-                : user.rol !== 'cliente'
-                  ? <EmptyPanel message="Estás con una cuenta de administración. Para reservar, entrá con una cuenta de cliente." />
-                  : (
-                    <form className="details-form" onSubmit={(event) => {
-                      event.preventDefault();
-                      setFormError(null);
-                      bookingMutation.mutate();
-                    }}>
-                      <label className="field">
-                        <span>Teléfono <small>(opcional)</small></span>
-                        <input type="tel" maxLength={40} value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+54 9 351..." />
-                      </label>
-                      <label className="field">
-                        <span>Notas <small>(opcional)</small></span>
-                        <textarea maxLength={1000} rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="¿Algo que tengan que saber antes de tu turno?" />
-                      </label>
-                      <div className="price-breakdown">
-                        <span>Precio del servicio <strong>{formatARS(selectedService.precio)}</strong></span>
-                        <span>Seña ahora <strong>{formatARS(selectedService.monto_sena)}</strong></span>
-                        <span>Saldo en el local <strong>{formatARS(Number(selectedService.precio) - Number(selectedService.monto_sena))}</strong></span>
-                      </div>
-                      {formError && <div className="alert alert-error" role="alert">{formError}</div>}
-                      <button className="button button-primary button-full" disabled={bookingMutation.isPending}>
-                        {bookingMutation.isPending ? 'Reservando...' : `Reservar y pagar seña · ${formatARS(selectedService.monto_sena)}`}
-                      </button>
-                      <p className="fine-print">Te guardamos el horario unos minutos mientras pagás con Mercado Pago.</p>
-                    </form>
-                  )}
+                    {formError && <div className="alert alert-error" role="alert">{formError}</div>}
+                    <button className="button button-primary button-full" disabled={bookingMutation.isPending}>
+                      {bookingMutation.isPending ? 'Reservando...' : `Reservar y pagar seña · ${formatARS(selectedService.monto_sena)}`}
+                    </button>
+                    <p className="fine-print">Te guardamos el horario unos minutos mientras pagás con Mercado Pago. Después te llega un email con un link para cancelar o cambiar el horario.</p>
+                  </form>
+                )}
           </StepCard>
         </div>
 
@@ -659,6 +716,19 @@ function MyTurnsPage() {
     onError: (error) => setFeedback(errorMessage(error)),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: ['my-turns'] }),
   });
+  const [moving, setMoving] = useState<number | null>(null);
+  const rescheduleMutation = useMutation({
+    mutationFn: (input: { id: number; inicio: string; profesionalId: number | null }) => apiRequest(`/turnos/${input.id}/reprogramar`, {
+      method: 'POST',
+      body: JSON.stringify({ inicio: input.inicio, profesionalId: input.profesionalId }),
+    }),
+    onSuccess: () => {
+      setMoving(null);
+      setFeedback('Listo, cambiamos el horario. Te mandamos la confirmación por email.');
+    },
+    onError: (error) => setFeedback(errorMessage(error)),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['my-turns'] }),
+  });
   const turns = turnsQuery.data?.turnos ?? [];
 
   return (
@@ -685,14 +755,32 @@ function MyTurnsPage() {
             if (window.confirm('¿Querés cancelar este turno? Si tiene una seña pagada, se solicitará el reembolso.')) {
               cancellationMutation.mutate(turn.id);
             }
-          }} />
+          }}>
+            {moving === turn.id ? (
+              <ReschedulePicker
+                slug={turn.negocio_slug}
+                serviceId={turn.servicio_id}
+                professionalId={turn.profesional_id}
+                currentStart={turn.inicio}
+                timeZone={turn.zona_horaria || DEFAULT_TIME_ZONE}
+                busy={rescheduleMutation.isPending}
+                onConfirm={(slot) => rescheduleMutation.mutate({ id: turn.id, ...slot })}
+                onCancel={() => setMoving(null)}
+              />
+            ) : turn.estado === 'confirmado' && (
+              <button className="button button-secondary" disabled={!turn.puede_reprogramar} onClick={() => {
+                setFeedback(null);
+                setMoving(turn.id);
+              }}>Cambiar horario</button>
+            )}
+          </TurnCard>
         ))}
       </div>
     </section>
   );
 }
 
-function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean; onCancel: () => void }) {
+function TurnCard({ turn, busy, onCancel, children }: { turn: CustomerTurn; busy: boolean; onCancel: () => void; children?: ReactNode }) {
   const statusLabels: Record<CustomerTurn['estado'], string> = {
     esperandoConfirmacion: 'Esperando pago',
     confirmado: 'Confirmado',
@@ -728,6 +816,8 @@ function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean;
       </div>
       {turn.pago_estado && <p className="muted small">Pago: {turn.pago_estado === 'approved' ? 'seña aprobada' : humanizeStatus(turn.pago_estado)}</p>}
       {turn.estado === 'confirmado' && <p className="cancellation-deadline">Podés cancelar hasta el {cancellationDeadline}.</p>}
+      {children}
+      <ManageRules turn={turn} />
       {(turn.estado === 'confirmado' || turn.estado === 'esperandoConfirmacion') && (
         <button className="button button-secondary cancel-button" disabled={!turn.puede_cancelar || busy} onClick={onCancel}>
           {!turn.puede_cancelar
@@ -752,11 +842,13 @@ function TurnCard({ turn, busy, onCancel }: { turn: CustomerTurn; busy: boolean;
 }
 
 function PaymentResultPage({ kind }: { kind: 'ok' | 'error' | 'pendiente' }) {
+  const { user } = useAuth();
+  const manageToken = sessionStorage.getItem(LAST_MANAGE_TOKEN_KEY);
   const content = {
     ok: {
       icon: '✓',
       title: '¡Gracias por tu reserva!',
-      message: 'Recibimos el regreso de Mercado Pago. La confirmación final llega cuando procesemos el pago; revisá “Mis turnos” en unos instantes.',
+      message: 'Recibimos el regreso de Mercado Pago. La confirmación final llega cuando procesemos el pago; en unos instantes te llega el email de confirmación.',
       style: 'result-success',
     },
     error: {
@@ -768,7 +860,7 @@ function PaymentResultPage({ kind }: { kind: 'ok' | 'error' | 'pendiente' }) {
     pendiente: {
       icon: '…',
       title: 'Pago pendiente',
-      message: 'Mercado Pago todavía está procesando el pago. Revisá “Mis turnos” más tarde para conocer el estado.',
+      message: 'Mercado Pago todavía está procesando el pago. Te avisamos por email cuando se confirme.',
       style: 'result-pending',
     },
   }[kind];
@@ -779,7 +871,9 @@ function PaymentResultPage({ kind }: { kind: 'ok' | 'error' | 'pendiente' }) {
         <h1>{content.title}</h1>
         <p>{content.message}</p>
         <div className="result-actions">
-          <Link className="button button-primary" to="/mis-turnos">Ver mis turnos</Link>
+          {user?.rol === 'cliente'
+            ? <Link className="button button-primary" to="/mis-turnos">Ver mis turnos</Link>
+            : manageToken && <Link className="button button-primary" to={`/turno/gestionar?token=${manageToken}`}>Ver mi turno</Link>}
           <Link className="button button-secondary" to="/">Ir al inicio</Link>
         </div>
       </div>
